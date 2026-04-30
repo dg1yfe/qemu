@@ -1,0 +1,866 @@
+/*
+ * HC32F460 SoC — Huada Semiconductor Cortex-M4F microcontroller
+ *
+ * SoC model: CPU core + memory + peripherals for USWB11A2 wallbox
+ * firmware emulation through FreeRTOS task scheduling and USART output.
+ *
+ * Copyright (c) 2025
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/log.h"
+#include "qapi/error.h"
+#include "hw/arm/hc32f460.h"
+#include "hw/core/irq.h"
+#include "hw/arm/boot.h"
+#include "hw/misc/unimp.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-clock.h"
+#include "system/address-spaces.h"
+#include "system/system.h"
+
+/* ── EFM (Embedded Flash Memory controller) ─────────────────────
+ *
+ * The firmware checks EFM status before and after flash operations.
+ * We return 0xFFFFFFFF for all reads (everything ready/unlocked).
+ */
+
+static uint64_t hc32f460_efm_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return 0xFFFFFFFF;
+}
+
+static void hc32f460_efm_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+}
+
+static const MemoryRegionOps hc32f460_efm_ops = {
+    .read = hc32f460_efm_read,
+    .write = hc32f460_efm_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── SRAMC (SRAM Controller) ────────────────────────────────────
+ *
+ * Stores writes and returns them on read so firmware can verify
+ * its own SRAM configuration (wait states, parity/ECC).
+ */
+
+static uint32_t sramc_regs[HC32F460_SRAMC_SIZE / 4];
+
+static uint64_t hc32f460_sramc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    if (offset < HC32F460_SRAMC_SIZE && (offset % 4) == 0) {
+        return sramc_regs[offset / 4];
+    }
+    return 0;
+}
+
+static void hc32f460_sramc_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    if (offset < HC32F460_SRAMC_SIZE && (offset % 4) == 0) {
+        sramc_regs[offset / 4] = (uint32_t)value;
+    }
+}
+
+static const MemoryRegionOps hc32f460_sramc_ops = {
+    .read = hc32f460_sramc_read,
+    .write = hc32f460_sramc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── CMU (Clock Management Unit) ─────────────────────────────────
+ *
+ * Read/write backing store initialized to 0xFF so status registers
+ * read as "all clocks ready" and config registers (PLLCFGR etc.)
+ * support read-modify-write sequences.
+ *
+ * This region also covers PWC upper registers (PWRC0+ at offsets
+ * 0x400-0x42F) since they share the same address space.
+ */
+
+static uint64_t hc32f460_cmu_read(void *opaque, hwaddr offset, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_CMU_SIZE) {
+        uint32_t val = 0;
+        memcpy(&val, &s->cmu_regs[offset], size);
+        return val;
+    }
+    return 0xFFFFFFFF;
+}
+
+static void hc32f460_cmu_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_CMU_SIZE) {
+        memcpy(&s->cmu_regs[offset], &value, size);
+    }
+}
+
+static const MemoryRegionOps hc32f460_cmu_ops = {
+    .read = hc32f460_cmu_read,
+    .write = hc32f460_cmu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── INTC (Interrupt Controller) ─────────────────────────────────
+ *
+ * Maps 128 interrupt sources to 32 NVIC IRQ lines.
+ * SEL registers at offsets 0x5C..0x25B hold the source ID per slot.
+ * Reset value is 0x1FF (unassigned).
+ */
+
+static uint64_t hc32f460_intc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset >= 0x5C && offset < 0x5C + 128 * 4) {
+        int idx = (offset - 0x5C) / 4;
+        return s->intc_sel[idx];
+    }
+    return 0;
+}
+
+static void hc32f460_intc_write(void *opaque, hwaddr offset,
+                                 uint64_t value, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset >= 0x5C && offset < 0x5C + 128 * 4) {
+        int idx = (offset - 0x5C) / 4;
+        s->intc_sel[idx] = (uint32_t)value;
+    }
+}
+
+static const MemoryRegionOps hc32f460_intc_ops = {
+    .read = hc32f460_intc_read,
+    .write = hc32f460_intc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── GPIO (port data registers) ─────────────────────────────────
+ *
+ * 6 ports (A-E, H) x 0x10 bytes = 0x60 total.
+ * PIDR returns PODR (loopback).
+ *
+ * Register offsets within each 0x10 block (per HC32F460 datasheet):
+ *   +0x00 PIDR  (input data, read-only — returns PODR)
+ *   +0x04 PODR  (output data, read-write)
+ *   +0x06 POER  (output enable, read-write)
+ *   +0x08 POSR  (set bits, write-only: PODR |= value)
+ *   +0x0A PORR  (reset bits, write-only: PODR &= ~value)
+ *   +0x0C POTR  (toggle bits, write-only: PODR ^= value)
+ */
+
+#define GPIO_NUM_PORTS  6
+#define GPIO_PORT_SIZE  0x10
+
+static struct {
+    uint16_t podr;
+    uint16_t poer;
+} gpio_ports[GPIO_NUM_PORTS];
+
+static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
+{
+    int port = offset / GPIO_PORT_SIZE;
+    int reg  = offset % GPIO_PORT_SIZE;
+
+    if (port >= GPIO_NUM_PORTS) {
+        return 0;
+    }
+
+    switch (reg) {
+    case 0x00: /* PIDR — loopback from PODR */
+        return gpio_ports[port].podr;
+    case 0x04: /* PODR */
+        return gpio_ports[port].podr;
+    case 0x06: /* POER */
+        return gpio_ports[port].poer;
+    default:
+        return 0;
+    }
+}
+
+static void hc32f460_gpio_write(void *opaque, hwaddr offset,
+                                 uint64_t value, unsigned size)
+{
+    int port = offset / GPIO_PORT_SIZE;
+    int reg  = offset % GPIO_PORT_SIZE;
+
+    if (port >= GPIO_NUM_PORTS) {
+        return;
+    }
+
+    switch (reg) {
+    case 0x04: /* PODR */
+        gpio_ports[port].podr = (uint16_t)value;
+        break;
+    case 0x06: /* POER */
+        gpio_ports[port].poer = (uint16_t)value;
+        break;
+    case 0x08: /* POSR — set bits */
+        gpio_ports[port].podr |= (uint16_t)value;
+        break;
+    case 0x0A: /* PORR — reset bits */
+        gpio_ports[port].podr &= ~(uint16_t)value;
+        break;
+    case 0x0C: /* POTR — toggle bits */
+        gpio_ports[port].podr ^= (uint16_t)value;
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps hc32f460_gpio_ops = {
+    .read = hc32f460_gpio_read,
+    .write = hc32f460_gpio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── GPIO config (PSPCR + PCR/PFSR pin function select) ──────────
+ *
+ * The firmware configures pin alternate functions via PFSR registers
+ * (e.g., USART TX/RX pin muxing).  PSPCR at offset 0x0C is the
+ * write-protection key (0xA501 unlock, 0xA500 lock).
+ * Simple byte-level read/write backing store.
+ */
+
+static uint64_t hc32f460_gpio_cfg_read(void *opaque, hwaddr offset,
+                                        unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_GPIO_CFG_SIZE) {
+        uint32_t val = 0;
+        memcpy(&val, &s->gpio_cfg_regs[offset], size);
+        return val;
+    }
+    return 0;
+}
+
+static void hc32f460_gpio_cfg_write(void *opaque, hwaddr offset,
+                                     uint64_t value, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_GPIO_CFG_SIZE) {
+        memcpy(&s->gpio_cfg_regs[offset], &value, size);
+    }
+}
+
+static const MemoryRegionOps hc32f460_gpio_cfg_ops = {
+    .read = hc32f460_gpio_cfg_read,
+    .write = hc32f460_gpio_cfg_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── PWC (Power Controller — FCG clock gates) ────────────────────
+ *
+ * FCG0-FCG3 at offsets 0x00-0x0C gate peripheral clocks.
+ * FCG0PC at 0x10 is the FCG0 protection register.
+ * Firmware writes config and reads back to verify.
+ */
+
+static uint64_t hc32f460_pwc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_PWC_SIZE) {
+        uint32_t val = 0;
+        memcpy(&val, &s->pwc_regs[offset], size);
+        return val;
+    }
+    return 0;
+}
+
+static void hc32f460_pwc_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_PWC_SIZE) {
+        memcpy(&s->pwc_regs[offset], &value, size);
+    }
+}
+
+static const MemoryRegionOps hc32f460_pwc_ops = {
+    .read = hc32f460_pwc_read,
+    .write = hc32f460_pwc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── PWC upper (FPRC + PWRC power config) ────────────────────────
+ *
+ * FPRC at offset 0x0E is the function protection register:
+ *   write 0xA501 to unlock, 0xA500 to lock.
+ * PWRC0-PWRC3 follow at offsets 0x10-0x13.
+ */
+
+static uint64_t hc32f460_pwc_ctrl_read(void *opaque, hwaddr offset,
+                                        unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_PWC_CTRL_SIZE) {
+        uint32_t val = 0;
+        memcpy(&val, &s->pwc_ctrl_regs[offset], size);
+        return val;
+    }
+    return 0;
+}
+
+static void hc32f460_pwc_ctrl_write(void *opaque, hwaddr offset,
+                                     uint64_t value, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_PWC_CTRL_SIZE) {
+        memcpy(&s->pwc_ctrl_regs[offset], &value, size);
+    }
+}
+
+static const MemoryRegionOps hc32f460_pwc_ctrl_ops = {
+    .read = hc32f460_pwc_ctrl_read,
+    .write = hc32f460_pwc_ctrl_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── USART (4 instances) ─────────────────────────────────────────
+ *
+ * HC32F460 USART register layout (per CM_USART_TypeDef):
+ *   +0x00 SR   (Status — read-only)
+ *   +0x04 TDR  (Transmit Data — 16-bit, write)
+ *   +0x06 RDR  (Receive Data — 16-bit, read-only)
+ *   +0x08 BRR  (Baud Rate — 32-bit)
+ *   +0x0C CR1  (Control 1 — 32-bit)
+ *   +0x10 CR2  (Control 2 — 32-bit)
+ *   +0x14 CR3  (Control 3 — 32-bit)
+ *   +0x18 PR   (Prescaler — 32-bit)
+ *
+ * SR always returns TXE | TC (transmit buffer empty + complete).
+ * Writes to TDR are logged as hex output per USART instance.
+ */
+
+typedef struct {
+    int index;          /* USART instance number (0-3) */
+    HC32F460State *soc;
+} USARTOpaque;
+
+static USARTOpaque usart_opaque[HC32F460_NUM_USART];
+
+static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
+{
+    USARTOpaque *u = opaque;
+    HC32F460State *s = u->soc;
+    int idx = u->index;
+
+    switch (offset) {
+    case USART_SR:
+        return USART_SR_TXE | USART_SR_TC;
+    case USART_TDR:
+        return 0;
+    case USART_RDR:
+        return 0;
+    case USART_BRR:
+        return s->usart_brr[idx];
+    case USART_CR1:
+        return s->usart_cr1[idx];
+    case USART_CR2:
+        return s->usart_cr2[idx];
+    case USART_CR3:
+        return s->usart_cr3[idx];
+    case USART_PR:
+        return s->usart_pr[idx];
+    default:
+        /* Byte-level access to CR1/CR2/CR3/PR (firmware does this) */
+        if (offset >= USART_BRR && offset < USART_BRR + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_brr[idx];
+            return p[offset - USART_BRR];
+        }
+        if (offset >= USART_CR1 && offset < USART_CR1 + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_cr1[idx];
+            return p[offset - USART_CR1];
+        }
+        if (offset >= USART_CR2 && offset < USART_CR2 + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_cr2[idx];
+            return p[offset - USART_CR2];
+        }
+        if (offset >= USART_CR3 && offset < USART_CR3 + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_cr3[idx];
+            return p[offset - USART_CR3];
+        }
+        if (offset >= USART_PR && offset < USART_PR + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_pr[idx];
+            return p[offset - USART_PR];
+        }
+        return 0;
+    }
+}
+
+static void hc32f460_usart_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    USARTOpaque *u = opaque;
+    HC32F460State *s = u->soc;
+    int idx = u->index;
+
+    switch (offset) {
+    case USART_SR:
+        /* Status register is read-only; writes ignored */
+        break;
+    case USART_TDR:
+        /* Log transmitted byte */
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "USART%d TX: 0x%02X '%c'\n",
+                      idx + 1, (uint8_t)value,
+                      ((uint8_t)value >= 0x20 && (uint8_t)value < 0x7F)
+                          ? (char)value : '.');
+        break;
+    case USART_BRR:
+        s->usart_brr[idx] = (uint32_t)value;
+        break;
+    case USART_CR1:
+        s->usart_cr1[idx] = (uint32_t)value;
+        break;
+    case USART_CR2:
+        s->usart_cr2[idx] = (uint32_t)value;
+        break;
+    case USART_CR3:
+        s->usart_cr3[idx] = (uint32_t)value;
+        break;
+    case USART_PR:
+        s->usart_pr[idx] = (uint32_t)value;
+        break;
+    default:
+        /* Byte-level access to config registers */
+        if (offset >= USART_BRR && offset < USART_BRR + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_brr[idx];
+            p[offset - USART_BRR] = (uint8_t)value;
+        } else if (offset >= USART_CR1 && offset < USART_CR1 + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_cr1[idx];
+            p[offset - USART_CR1] = (uint8_t)value;
+        } else if (offset >= USART_CR2 && offset < USART_CR2 + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_cr2[idx];
+            p[offset - USART_CR2] = (uint8_t)value;
+        } else if (offset >= USART_CR3 && offset < USART_CR3 + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_cr3[idx];
+            p[offset - USART_CR3] = (uint8_t)value;
+        } else if (offset >= USART_PR && offset < USART_PR + 4) {
+            uint8_t *p = (uint8_t *)&s->usart_pr[idx];
+            p[offset - USART_PR] = (uint8_t)value;
+        }
+        break;
+    }
+}
+
+static const MemoryRegionOps hc32f460_usart_ops = {
+    .read = hc32f460_usart_read,
+    .write = hc32f460_usart_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── Timer6 (3 units) ───────────────────────────────────────────────
+ *
+ * HC32F460 Timer6 — 16-bit general-purpose timer with compare match,
+ * overflow, and underflow interrupts.
+ *
+ * The wallbox firmware uses Timer6 Unit 1 as the 1 ms application tick
+ * source.  The underflow interrupt (INTC source 103) fires every period
+ * and its ISR (systick_energy_isr) increments g_systick_ms, driving the
+ * entire application state machine.
+ *
+ * Register layout (per CM_TMR6_TypeDef, offsets in bytes):
+ *   0x00  CNTER   Counter value
+ *   0x04  PERAR   Period register A
+ *   0x08  PERBR   Period register B
+ *   ...
+ *   0x10  GCMAR   General compare match A
+ *   ...
+ *   0x50  GCONR   General control (START, MODE, CKDIV, DIR)
+ *   0x54  ICONR   Interrupt control (enable bits)
+ *   ...
+ *   0x70  STFLR   Status flags (OVFF, UDFF, CMAF, …)
+ */
+
+/* Register offsets */
+#define TMR6_CNTER  0x00
+#define TMR6_PERAR  0x04
+#define TMR6_GCONR  0x50
+#define TMR6_ICONR  0x54
+#define TMR6_STFLR  0x70
+
+/* GCONR bits */
+#define TMR6_GCONR_START    (1u << 0)
+#define TMR6_GCONR_CKDIV_POS 4
+#define TMR6_GCONR_CKDIV_MSK (0xFu << TMR6_GCONR_CKDIV_POS)
+
+/* ICONR bits */
+#define TMR6_ICONR_INTENA    (1u << 0)    /* Compare match A */
+#define TMR6_ICONR_INTENOVF  (1u << 6)    /* Overflow */
+#define TMR6_ICONR_INTENUDF  (1u << 7)    /* Underflow */
+
+/* STFLR bits */
+#define TMR6_STFLR_CMAF      (1u << 0)
+#define TMR6_STFLR_OVFF      (1u << 6)
+#define TMR6_STFLR_UDFF      (1u << 7)
+
+/* INTC interrupt source IDs for Timer6 units */
+static const int tmr6_src_ovf[HC32F460_NUM_TMR6] = { 102, 118, 134 };
+static const int tmr6_src_udf[HC32F460_NUM_TMR6] = { 103, 119, 135 };
+static const int tmr6_src_gcma[HC32F460_NUM_TMR6] = { 96, 112, 128 };
+
+/* Clock divider LUT: CKDIV field value → divisor */
+static const uint32_t tmr6_ckdiv_table[] = {
+    1, 2, 4, 8, 16, 64, 256, 1024
+};
+
+typedef struct {
+    int index;
+    HC32F460State *soc;
+} TMR6Opaque;
+
+static TMR6Opaque tmr6_opaque[HC32F460_NUM_TMR6];
+
+/* Look up which NVIC IRQ(s) an INTC source is mapped to and pulse them */
+static void hc32f460_intc_fire_source(HC32F460State *s, int source_id)
+{
+    for (int i = 0; i < HC32F460_NUM_IRQ; i++) {
+        if ((s->intc_sel[i] & 0x1FF) == (uint32_t)source_id) {
+            qemu_irq_pulse(s->nvic_irq[i]);
+        }
+    }
+}
+
+static void hc32f460_tmr6_tick(void *opaque)
+{
+    TMR6Opaque *t = opaque;
+    HC32F460State *s = t->soc;
+    int idx = t->index;
+    uint32_t *regs = s->tmr6_regs[idx];
+    uint32_t iconr = regs[TMR6_ICONR / 4];
+    uint32_t gconr = regs[TMR6_GCONR / 4];
+    uint32_t perar = regs[TMR6_PERAR / 4];
+
+    /* Set overflow + underflow flags (simplified: both fire per period) */
+    regs[TMR6_STFLR / 4] |= TMR6_STFLR_OVFF | TMR6_STFLR_UDFF;
+
+    /* Fire NVIC IRQs for enabled interrupt sources */
+    if (iconr & TMR6_ICONR_INTENOVF) {
+        hc32f460_intc_fire_source(s, tmr6_src_ovf[idx]);
+    }
+    if (iconr & TMR6_ICONR_INTENUDF) {
+        hc32f460_intc_fire_source(s, tmr6_src_udf[idx]);
+    }
+
+    /* Reschedule if still running */
+    if (!(gconr & TMR6_GCONR_START)) {
+        return;
+    }
+
+    uint32_t ckdiv_field = (gconr & TMR6_GCONR_CKDIV_MSK) >> TMR6_GCONR_CKDIV_POS;
+    uint32_t ckdiv = (ckdiv_field < ARRAY_SIZE(tmr6_ckdiv_table))
+                     ? tmr6_ckdiv_table[ckdiv_field] : 1;
+    int64_t clk_hz = clock_get_hz(s->sysclk);
+    if (clk_hz == 0) {
+        clk_hz = HC32F460_SYSCLK_FRQ;
+    }
+
+    int64_t period_ns = ((int64_t)(perar + 1) * ckdiv * 1000000000LL) / clk_hz;
+    if (period_ns < 100000) {
+        period_ns = 1000000;  /* floor at 1 ms */
+    }
+
+    timer_mod(s->tmr6_timer[idx],
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period_ns);
+}
+
+static void hc32f460_tmr6_update_timer(HC32F460State *s, int idx)
+{
+    uint32_t *regs = s->tmr6_regs[idx];
+    uint32_t gconr = regs[TMR6_GCONR / 4];
+    uint32_t perar = regs[TMR6_PERAR / 4];
+
+    if (gconr & TMR6_GCONR_START) {
+        uint32_t ckdiv_field = (gconr & TMR6_GCONR_CKDIV_MSK)
+                               >> TMR6_GCONR_CKDIV_POS;
+        uint32_t ckdiv = (ckdiv_field < ARRAY_SIZE(tmr6_ckdiv_table))
+                         ? tmr6_ckdiv_table[ckdiv_field] : 1;
+        int64_t clk_hz = clock_get_hz(s->sysclk);
+        if (clk_hz == 0) {
+            clk_hz = HC32F460_SYSCLK_FRQ;
+        }
+
+        int64_t period_ns = ((int64_t)(perar + 1) * ckdiv * 1000000000LL)
+                            / clk_hz;
+        if (period_ns < 100000) {
+            period_ns = 1000000;
+        }
+
+        timer_mod(s->tmr6_timer[idx],
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period_ns);
+    } else {
+        timer_del(s->tmr6_timer[idx]);
+    }
+}
+
+static uint64_t hc32f460_tmr6_read(void *opaque, hwaddr offset, unsigned size)
+{
+    TMR6Opaque *t = opaque;
+    HC32F460State *s = t->soc;
+    int idx = t->index;
+
+    if (offset < HC32F460_TMR6_REG_SIZE && (offset % 4) == 0) {
+        return s->tmr6_regs[idx][offset / 4];
+    }
+    return 0;
+}
+
+static void hc32f460_tmr6_write(void *opaque, hwaddr offset,
+                                 uint64_t value, unsigned size)
+{
+    TMR6Opaque *t = opaque;
+    HC32F460State *s = t->soc;
+    int idx = t->index;
+
+    if (offset >= HC32F460_TMR6_REG_SIZE || (offset % 4) != 0) {
+        return;
+    }
+
+    uint32_t old_val = s->tmr6_regs[idx][offset / 4];
+    s->tmr6_regs[idx][offset / 4] = (uint32_t)value;
+
+    switch (offset) {
+    case TMR6_GCONR:
+        /* START bit changed → start or stop the timer */
+        if ((value ^ old_val) & TMR6_GCONR_START) {
+            hc32f460_tmr6_update_timer(s, idx);
+        }
+        break;
+    case TMR6_STFLR:
+        /* Firmware writes 0 to clear flags — accept the write (already stored) */
+        break;
+    case TMR6_PERAR:
+        /* Period changed while running → update timer */
+        if (s->tmr6_regs[idx][TMR6_GCONR / 4] & TMR6_GCONR_START) {
+            hc32f460_tmr6_update_timer(s, idx);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps hc32f460_tmr6_ops = {
+    .read = hc32f460_tmr6_read,
+    .write = hc32f460_tmr6_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+/* ── SoC initialization ─────────────────────────────────────────── */
+
+static const uint32_t usart_bases[HC32F460_NUM_USART] = {
+    HC32F460_USART1_BASE,
+    HC32F460_USART2_BASE,
+    HC32F460_USART3_BASE,
+    HC32F460_USART4_BASE,
+};
+
+static const char *usart_names[HC32F460_NUM_USART] = {
+    "hc32f460.usart1",
+    "hc32f460.usart2",
+    "hc32f460.usart3",
+    "hc32f460.usart4",
+};
+
+static const uint32_t tmr6_bases[HC32F460_NUM_TMR6] = {
+    HC32F460_TMR6_1_BASE,
+    HC32F460_TMR6_2_BASE,
+    HC32F460_TMR6_3_BASE,
+};
+
+static const char *tmr6_names[HC32F460_NUM_TMR6] = {
+    "hc32f460.tmr6_1",
+    "hc32f460.tmr6_2",
+    "hc32f460.tmr6_3",
+};
+
+static void hc32f460_soc_init(Object *obj)
+{
+    HC32F460State *s = HC32F460_SOC(obj);
+
+    object_initialize_child(obj, "armv7m", &s->armv7m, TYPE_ARMV7M);
+
+    s->sysclk = qdev_init_clock_in(DEVICE(obj), "sysclk", NULL, NULL, 0);
+    s->refclk = qdev_init_clock_in(DEVICE(obj), "refclk", NULL, NULL, 0);
+
+    /* INTC SEL registers default to 0x1FF (unassigned) */
+    for (int i = 0; i < 128; i++) {
+        s->intc_sel[i] = 0x1FF;
+    }
+
+    /* CMU backing store: all 0xFF so status bits read as "ready" */
+    memset(s->cmu_regs, 0xFF, sizeof(s->cmu_regs));
+}
+
+static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
+{
+    HC32F460State *s = HC32F460_SOC(dev);
+    MemoryRegion *sys_mem = get_system_memory();
+    DeviceState *armv7m;
+
+    /* ── RAM ─────────────────────────────────────────────────── */
+    memory_region_init_ram(&s->sram3, OBJECT(dev), "hc32f460.sram3",
+                           HC32F460_SRAM3_SIZE, errp);
+    if (*errp) return;
+    memory_region_add_subregion(sys_mem, HC32F460_SRAM3_BASE, &s->sram3);
+
+    memory_region_init_ram(&s->sram12, OBJECT(dev), "hc32f460.sram12",
+                           HC32F460_SRAM12_SIZE, errp);
+    if (*errp) return;
+    memory_region_add_subregion(sys_mem, HC32F460_SRAM12_BASE, &s->sram12);
+
+    /* ── Flash (RAM to allow runtime patching of stubs) ────────── */
+    memory_region_init_ram(&s->flash, OBJECT(dev), "hc32f460.flash",
+                           HC32F460_FLASH_SIZE, errp);
+    if (*errp) return;
+    memory_region_add_subregion(sys_mem, HC32F460_FLASH_BASE, &s->flash);
+
+    /* ── ARMv7M CPU ──────────────────────────────────────────── */
+    armv7m = DEVICE(&s->armv7m);
+    qdev_prop_set_uint32(armv7m, "num-irq", HC32F460_NUM_IRQ);
+    qdev_prop_set_string(armv7m, "cpu-type",
+                         ARM_CPU_TYPE_NAME("cortex-m4"));
+    qdev_prop_set_bit(armv7m, "vfp", true);
+    qdev_prop_set_bit(armv7m, "dsp", true);
+    qdev_prop_set_bit(armv7m, "enable-bitband", true);
+    qdev_prop_set_uint8(armv7m, "num-prio-bits", 4);
+    qdev_connect_clock_in(armv7m, "cpuclk", s->sysclk);
+    qdev_connect_clock_in(armv7m, "refclk", s->refclk);
+    object_property_set_link(OBJECT(&s->armv7m), "memory",
+                             OBJECT(sys_mem), &error_abort);
+    sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), errp);
+    if (*errp) return;
+
+    /* ── EFM ─────────────────────────────────────────────────── */
+    memory_region_init_io(&s->efm, OBJECT(dev), &hc32f460_efm_ops,
+                          s, "hc32f460.efm", HC32F460_EFM_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_EFM_BASE, &s->efm);
+
+    /* ── SRAMC ──────────────────────────────────────────────── */
+    memory_region_init_io(&s->sramc, OBJECT(dev), &hc32f460_sramc_ops,
+                          s, "hc32f460.sramc", HC32F460_SRAMC_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_SRAMC_BASE, &s->sramc);
+
+    /* ── PWC (FCG clock gates) ────────────────────────────────── */
+    memory_region_init_io(&s->pwc, OBJECT(dev), &hc32f460_pwc_ops,
+                          s, "hc32f460.pwc", HC32F460_PWC_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_PWC_BASE, &s->pwc);
+
+    /* ── INTC ────────────────────────────────────────────────── */
+    memory_region_init_io(&s->intc, OBJECT(dev), &hc32f460_intc_ops,
+                          s, "hc32f460.intc", HC32F460_INTC_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_INTC_BASE, &s->intc);
+
+    /* ── GPIO (port data registers) ──────────────────────────── */
+    memory_region_init_io(&s->gpio, OBJECT(dev), &hc32f460_gpio_ops,
+                          s, "hc32f460.gpio", HC32F460_GPIO_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_GPIO_BASE, &s->gpio);
+
+    /* ── GPIO config (PSPCR + PCR/PFSR) ──────────────────────── */
+    memory_region_init_io(&s->gpio_cfg, OBJECT(dev), &hc32f460_gpio_cfg_ops,
+                          s, "hc32f460.gpio_cfg", HC32F460_GPIO_CFG_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_GPIO_CFG_BASE, &s->gpio_cfg);
+
+    /* ── PWC upper (FPRC + PWRC) ─────────────────────────────── */
+    memory_region_init_io(&s->pwc_ctrl, OBJECT(dev), &hc32f460_pwc_ctrl_ops,
+                          s, "hc32f460.pwc_ctrl", HC32F460_PWC_CTRL_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_PWC_CTRL_BASE, &s->pwc_ctrl);
+
+    /* ── CMU ─────────────────────────────────────────────────── */
+    memory_region_init_io(&s->cmu, OBJECT(dev), &hc32f460_cmu_ops,
+                          s, "hc32f460.cmu", HC32F460_CMU_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_CMU_BASE, &s->cmu);
+
+    /* ── USART (4 instances) ─────────────────────────────────── */
+    for (int i = 0; i < HC32F460_NUM_USART; i++) {
+        usart_opaque[i].index = i;
+        usart_opaque[i].soc = s;
+        memory_region_init_io(&s->usart[i], OBJECT(dev), &hc32f460_usart_ops,
+                              &usart_opaque[i], usart_names[i],
+                              HC32F460_USART_SIZE);
+        memory_region_add_subregion(sys_mem, usart_bases[i], &s->usart[i]);
+    }
+
+    /* ── Cache NVIC IRQ lines for peripheral→NVIC signaling ──── */
+    for (int i = 0; i < HC32F460_NUM_IRQ; i++) {
+        s->nvic_irq[i] = qdev_get_gpio_in(armv7m, i);
+    }
+
+    /* ── Timer6 (3 units) ───────────────────────────────────── */
+    for (int i = 0; i < HC32F460_NUM_TMR6; i++) {
+        tmr6_opaque[i].index = i;
+        tmr6_opaque[i].soc = s;
+        memory_region_init_io(&s->tmr6[i], OBJECT(dev), &hc32f460_tmr6_ops,
+                              &tmr6_opaque[i], tmr6_names[i],
+                              HC32F460_TMR6_SPACING);
+        memory_region_add_subregion(sys_mem, tmr6_bases[i], &s->tmr6[i]);
+
+        s->tmr6_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                         hc32f460_tmr6_tick,
+                                         &tmr6_opaque[i]);
+    }
+
+    /* ── Catch-all for unmodeled peripheral space ────────────── */
+    create_unimplemented_device("hc32f460.periph",
+                                0x40000000, 0x20000000);
+}
+
+static void hc32f460_soc_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    dc->realize = hc32f460_soc_realize;
+}
+
+static const TypeInfo hc32f460_soc_info = {
+    .name          = TYPE_HC32F460_SOC,
+    .parent        = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(HC32F460State),
+    .instance_init = hc32f460_soc_init,
+    .class_init    = hc32f460_soc_class_init,
+};
+
+static void hc32f460_soc_register_types(void)
+{
+    type_register_static(&hc32f460_soc_info);
+}
+
+type_init(hc32f460_soc_register_types)
