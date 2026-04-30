@@ -685,6 +685,391 @@ static const MemoryRegionOps hc32f460_tmr6_ops = {
     .impl.max_access_size = 4,
 };
 
+/* ── DMA (2 units, 4 channels each) ──────────────────────────────────
+ *
+ * HC32F460 DMA controller with 4 channels per unit.  The wallbox firmware
+ * uses DMA1 channel 0 to transfer ADC1 results (16 halfwords from
+ * ADC1_DR → 0x1FFF8D00) and DMA1 channel 3 for ADC2 (1 halfword from
+ * ADC2_DR → 0x1FFF8D20).
+ *
+ * Register layout (from CM_DMA_TypeDef):
+ *   0x00  EN          DMA global enable
+ *   0x04  INTSTAT0    Error interrupt status (read-only)
+ *   0x08  INTSTAT1    TC/BTC interrupt status (read-only)
+ *   0x0C  INTMASK0    Error interrupt mask
+ *   0x10  INTMASK1    TC/BTC interrupt mask
+ *   0x14  INTCLR0     Error interrupt clear (write-only)
+ *   0x18  INTCLR1     TC/BTC interrupt clear (write-only)
+ *   0x1C  CHEN        Channel enable
+ *   0x20  REQSTAT     Request status (read-only)
+ *   0x24  CHSTAT      Channel status (read-only)
+ *   0x2C  RCFGCTL     Reconfig control
+ *   0x30  SWREQ       Software request (write-only)
+ *   0x40+ch*0x40: Per-channel registers (SAR, DAR, DTCTL, RPT, ...)
+ *
+ * INTC interrupt sources for DMA1 BTC: ch0=40, ch1=41, ch2=42, ch3=43
+ * INTC interrupt sources for DMA2 BTC: ch0=48, ch1=49, ch2=50, ch3=51
+ */
+
+/* DMA register offsets */
+#define DMA_EN        0x00
+#define DMA_INTSTAT0  0x04
+#define DMA_INTSTAT1  0x08
+#define DMA_INTMASK0  0x0C
+#define DMA_INTMASK1  0x10
+#define DMA_INTCLR0   0x14
+#define DMA_INTCLR1   0x18
+#define DMA_CHEN      0x1C
+
+/* INTSTAT1 / INTCLR1 bits */
+#define DMA_INTSTAT1_BTC_POS  16
+
+/* INTC source IDs for DMA BTC (Block Transfer Complete) */
+static const int dma_src_btc[HC32F460_NUM_DMA][HC32F460_DMA_NUM_CH] = {
+    { 40, 41, 42, 43 },    /* DMA1 channels 0-3 */
+    { 48, 49, 50, 51 },    /* DMA2 channels 0-3 */
+};
+
+typedef struct {
+    int index;
+    HC32F460State *soc;
+} DMAOpaque;
+
+static DMAOpaque dma_opaque[HC32F460_NUM_DMA];
+
+static uint64_t hc32f460_dma_read(void *opaque, hwaddr offset, unsigned size)
+{
+    DMAOpaque *d = opaque;
+    HC32F460State *s = d->soc;
+    int idx = d->index;
+
+    if (offset + size <= HC32F460_DMA_REG_SIZE && (offset % 4) == 0) {
+        return s->dma_regs[idx][offset / 4];
+    }
+    return 0;
+}
+
+static void hc32f460_dma_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    DMAOpaque *d = opaque;
+    HC32F460State *s = d->soc;
+    int idx = d->index;
+
+    if (offset + size > HC32F460_DMA_REG_SIZE || (offset % 4) != 0) {
+        return;
+    }
+
+    switch (offset) {
+    case DMA_INTSTAT0:
+    case DMA_INTSTAT1:
+        /* Read-only status registers — ignore writes */
+        break;
+    case DMA_INTCLR0:
+        /* Clear error flags */
+        s->dma_regs[idx][DMA_INTSTAT0 / 4] &= ~(uint32_t)value;
+        break;
+    case DMA_INTCLR1:
+        /* Clear TC/BTC flags */
+        s->dma_regs[idx][DMA_INTSTAT1 / 4] &= ~(uint32_t)value;
+        break;
+    default:
+        s->dma_regs[idx][offset / 4] = (uint32_t)value;
+        break;
+    }
+}
+
+static const MemoryRegionOps hc32f460_dma_ops = {
+    .read = hc32f460_dma_read,
+    .write = hc32f460_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+/**
+ * hc32f460_dma_fire_btc - Signal DMA Block Transfer Complete for a channel.
+ *
+ * Sets the BTC flag in INTSTAT1 and fires the corresponding INTC source
+ * without performing a transfer.  Use when the world model has already
+ * written data directly to the destination buffer.
+ */
+void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel)
+{
+    if (dma_unit >= HC32F460_NUM_DMA || channel >= HC32F460_DMA_NUM_CH) {
+        return;
+    }
+    /* Set BTC flag for this channel */
+    s->dma_regs[dma_unit][DMA_INTSTAT1 / 4] |=
+        (1u << (DMA_INTSTAT1_BTC_POS + channel));
+    /* Fire INTC source */
+    hc32f460_intc_fire_source(s, dma_src_btc[dma_unit][channel]);
+}
+
+/* ── ADC (2 units) ──────────────────────────────────────────────────
+ *
+ * HC32F460 12-bit SAR ADC.  The wallbox firmware uses ADC1 for voltage/
+ * current channels and ADC2 for auxiliary measurements.  ADC conversions
+ * are triggered by TMRA5 via AOS and results transferred by DMA.
+ *
+ * For emulation: the register store lets the firmware init succeed
+ * (config + read-back verification).  The actual sample data is written
+ * directly to the DMA destination buffer by the world model, bypassing
+ * the ADC data registers entirely.
+ *
+ * Register layout (key offsets within 1 KB region):
+ *   0x00  STR     Start control
+ *   0x04  CR0     Control register 0
+ *   0x06  CR1     Control register 1
+ *   0x08  TRGSR   Trigger source (16-bit: seqA/seqB trigger select)
+ *   0x0A  reserved
+ *   0x0C  CHSELRA0  Channel select register A0
+ *   0x10  CHSELRA1  Channel select register A1
+ *   ...
+ *   0x40  DR0..DR15  Data registers (16-bit each, 2-byte stride)
+ */
+
+typedef struct {
+    int index;
+    HC32F460State *soc;
+} ADCOpaque;
+
+static ADCOpaque adc_opaque[HC32F460_NUM_ADC];
+
+static uint64_t hc32f460_adc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    ADCOpaque *a = opaque;
+    HC32F460State *s = a->soc;
+    int idx = a->index;
+
+    if (offset + size <= HC32F460_ADC_REG_SIZE) {
+        uint64_t val = 0;
+        memcpy(&val, ((uint8_t *)s->adc_regs[idx]) + offset, size);
+        return val;
+    }
+    return 0;
+}
+
+static void hc32f460_adc_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    ADCOpaque *a = opaque;
+    HC32F460State *s = a->soc;
+    int idx = a->index;
+
+    if (offset + size > HC32F460_ADC_REG_SIZE) {
+        return;
+    }
+    memcpy(((uint8_t *)s->adc_regs[idx]) + offset, &value, size);
+}
+
+static const MemoryRegionOps hc32f460_adc_ops = {
+    .read = hc32f460_adc_read,
+    .write = hc32f460_adc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ── TimerA (6 units) ──────────────────────────────────────────────
+ *
+ * HC32F460 TimerA — 16-bit general-purpose timer with compare/capture,
+ * PWM output, and hardware event triggering.
+ *
+ * The wallbox firmware uses TimerA Unit 5 (0x40016000) as the 10 kHz
+ * ADC trigger source.  TMRA5 overflow is routed through AOS (Advanced
+ * Operating System event controller) to start ADC1 sequence A
+ * conversions.
+ *
+ * Register layout (from CM_TMRA_TypeDef):
+ *   0x00  CNTER    Counter value (16-bit)
+ *   0x04  PERAR    Period register (16-bit)
+ *   0x40  CMPAR1-8 Compare registers (8 channels, 16-bit each, 4-byte stride)
+ *   0x80  BCSTRL   Basic control low (START, MODE, DIR, SYNST, CKDIV[7:4])
+ *   0x81  BCSTRH   Basic control high (ITENOVF[6], ITENUDFF[5], OVFF[6], UDFF[7])
+ *   0x84  HCONR    Hardware count control (16-bit)
+ *   0x88  HCUPR    Hardware count-up triggers
+ *   0x8C  HCDOR    Hardware count-down triggers
+ *   0x90  ICONR    Interrupt control (16-bit)
+ *   0x94  ECONR    Event control
+ *   0x98  FCONR    Filter control
+ *   0x9C  STFLR    Status flags (16-bit)
+ */
+
+/* Register offsets */
+#define TMRA_CNTER    0x00
+#define TMRA_PERAR    0x04
+#define TMRA_CMPAR1   0x40
+#define TMRA_BCSTRL   0x80
+#define TMRA_BCSTRH   0x81
+#define TMRA_ICONR    0x90
+#define TMRA_STFLR    0x9C
+
+/* BCSTRL bits */
+#define TMRA_BCSTRL_START     (1u << 0)
+#define TMRA_BCSTRL_MODE      (1u << 1)   /* 0=sawtooth, 1=triangle */
+#define TMRA_BCSTRL_DIR       (1u << 2)   /* 0=count down, 1=count up */
+#define TMRA_BCSTRL_CKDIV_POS 4
+#define TMRA_BCSTRL_CKDIV_MSK (0xFu << TMRA_BCSTRL_CKDIV_POS)
+
+/* BCSTRH bits (offset 0x81) */
+#define TMRA_BCSTRH_ITENOVF   (1u << 6)   /* Overflow interrupt enable */
+#define TMRA_BCSTRH_ITENUDF   (1u << 5)   /* Underflow interrupt enable */
+#define TMRA_BCSTRH_OVFF      (1u << 6)   /* Overflow flag */
+#define TMRA_BCSTRH_UDFF      (1u << 7)   /* Underflow flag */
+
+/* Clock divider LUT: CKDIV field value → divisor */
+static const uint32_t tmra_ckdiv_table[] = {
+    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024
+};
+
+/* INTC interrupt source IDs for TimerA overflow (per unit) */
+static const int tmra_src_ovf[HC32F460_NUM_TMRA] = {
+    256, 257, 258, 259, 260, 261
+};
+
+typedef struct {
+    int index;
+    HC32F460State *soc;
+} TMRAOpaque;
+
+static TMRAOpaque tmra_opaque[HC32F460_NUM_TMRA];
+
+static void hc32f460_tmra_tick(void *opaque)
+{
+    TMRAOpaque *t = opaque;
+    HC32F460State *s = t->soc;
+    int idx = t->index;
+    uint8_t *regs = s->tmra_regs[idx];
+    uint8_t bcstrl = regs[TMRA_BCSTRL];
+
+    /* Set overflow flag in BCSTRH */
+    regs[TMRA_BCSTRH] |= TMRA_BCSTRH_OVFF;
+
+    /* Fire INTC source if overflow interrupt enabled */
+    if (regs[TMRA_BCSTRH] & TMRA_BCSTRH_ITENOVF) {
+        hc32f460_intc_fire_source(s, tmra_src_ovf[idx]);
+    }
+
+    /* Reschedule if still running */
+    if (!(bcstrl & TMRA_BCSTRL_START)) {
+        return;
+    }
+
+    uint32_t ckdiv_field = (bcstrl & TMRA_BCSTRL_CKDIV_MSK)
+                           >> TMRA_BCSTRL_CKDIV_POS;
+    uint32_t ckdiv = (ckdiv_field < ARRAY_SIZE(tmra_ckdiv_table))
+                     ? tmra_ckdiv_table[ckdiv_field] : 1;
+    uint16_t perar;
+    memcpy(&perar, &regs[TMRA_PERAR], sizeof(perar));
+
+    int64_t clk_hz = clock_get_hz(s->sysclk);
+    if (clk_hz == 0) {
+        clk_hz = HC32F460_SYSCLK_FRQ;
+    }
+
+    int64_t period_ns = ((int64_t)(perar + 1) * ckdiv * 1000000000LL) / clk_hz;
+    if (period_ns < 1000) {
+        period_ns = 1000;  /* floor at 1 µs */
+    }
+
+    timer_mod(s->tmra_timer[idx],
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period_ns);
+}
+
+static void hc32f460_tmra_update_timer(HC32F460State *s, int idx)
+{
+    uint8_t *regs = s->tmra_regs[idx];
+    uint8_t bcstrl = regs[TMRA_BCSTRL];
+
+    /* TODO: Timer disabled pending ADC/DMA model integration.
+     * The 10 kHz TMRA5 timer currently has no useful work to do (no ADC
+     * to trigger), and may cause init-sequence timing issues.  Re-enable
+     * when the ADC/DMA pipeline is implemented.
+     */
+    (void)bcstrl;
+    return;
+
+    if (bcstrl & TMRA_BCSTRL_START) {
+        uint32_t ckdiv_field = (bcstrl & TMRA_BCSTRL_CKDIV_MSK)
+                               >> TMRA_BCSTRL_CKDIV_POS;
+        uint32_t ckdiv = (ckdiv_field < ARRAY_SIZE(tmra_ckdiv_table))
+                         ? tmra_ckdiv_table[ckdiv_field] : 1;
+        uint16_t perar;
+        memcpy(&perar, &regs[TMRA_PERAR], sizeof(perar));
+
+        int64_t clk_hz = clock_get_hz(s->sysclk);
+        if (clk_hz == 0) {
+            clk_hz = HC32F460_SYSCLK_FRQ;
+        }
+
+        int64_t period_ns = ((int64_t)(perar + 1) * ckdiv * 1000000000LL)
+                            / clk_hz;
+        if (period_ns < 1000) {
+            period_ns = 1000;
+        }
+
+        timer_mod(s->tmra_timer[idx],
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period_ns);
+    } else {
+        timer_del(s->tmra_timer[idx]);
+    }
+}
+
+static uint64_t hc32f460_tmra_read(void *opaque, hwaddr offset, unsigned size)
+{
+    TMRAOpaque *t = opaque;
+    HC32F460State *s = t->soc;
+    int idx = t->index;
+
+    if (offset + size <= HC32F460_TMRA_REG_SIZE) {
+        uint64_t val = 0;
+        memcpy(&val, &s->tmra_regs[idx][offset], size);
+        return val;
+    }
+    return 0;
+}
+
+static void hc32f460_tmra_write(void *opaque, hwaddr offset,
+                                 uint64_t value, unsigned size)
+{
+    TMRAOpaque *t = opaque;
+    HC32F460State *s = t->soc;
+    int idx = t->index;
+
+    if (offset + size > HC32F460_TMRA_REG_SIZE) {
+        return;
+    }
+
+    uint8_t old_bcstrl = s->tmra_regs[idx][TMRA_BCSTRL];
+
+    /* Store the value */
+    memcpy(&s->tmra_regs[idx][offset], &value, size);
+
+    /* Check if START bit changed (BCSTRL is at offset 0x80) */
+    if (offset <= TMRA_BCSTRL && offset + size > TMRA_BCSTRL) {
+        uint8_t new_bcstrl = s->tmra_regs[idx][TMRA_BCSTRL];
+        if ((new_bcstrl ^ old_bcstrl) & TMRA_BCSTRL_START) {
+            hc32f460_tmra_update_timer(s, idx);
+        }
+    }
+
+    /* Period changed while running */
+    if (offset <= TMRA_PERAR && offset + size > TMRA_PERAR) {
+        if (s->tmra_regs[idx][TMRA_BCSTRL] & TMRA_BCSTRL_START) {
+            hc32f460_tmra_update_timer(s, idx);
+        }
+    }
+}
+
+static const MemoryRegionOps hc32f460_tmra_ops = {
+    .read = hc32f460_tmra_read,
+    .write = hc32f460_tmra_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
 /* ── SoC initialization ─────────────────────────────────────────── */
 
 static const uint32_t usart_bases[HC32F460_NUM_USART] = {
@@ -711,6 +1096,24 @@ static const char *tmr6_names[HC32F460_NUM_TMR6] = {
     "hc32f460.tmr6_1",
     "hc32f460.tmr6_2",
     "hc32f460.tmr6_3",
+};
+
+static const uint32_t tmra_bases[HC32F460_NUM_TMRA] = {
+    HC32F460_TMRA_1_BASE,
+    HC32F460_TMRA_2_BASE,
+    HC32F460_TMRA_3_BASE,
+    HC32F460_TMRA_4_BASE,
+    HC32F460_TMRA_5_BASE,
+    HC32F460_TMRA_6_BASE,
+};
+
+static const char *tmra_names[HC32F460_NUM_TMRA] = {
+    "hc32f460.tmra_1",
+    "hc32f460.tmra_2",
+    "hc32f460.tmra_3",
+    "hc32f460.tmra_4",
+    "hc32f460.tmra_5",
+    "hc32f460.tmra_6",
 };
 
 static void hc32f460_soc_init(Object *obj)
@@ -837,6 +1240,56 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
         s->tmr6_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                          hc32f460_tmr6_tick,
                                          &tmr6_opaque[i]);
+    }
+
+    /* ── TimerA (6 units) ──────────────────────────────────── */
+    for (int i = 0; i < HC32F460_NUM_TMRA; i++) {
+        tmra_opaque[i].index = i;
+        tmra_opaque[i].soc = s;
+        memory_region_init_io(&s->tmra[i], OBJECT(dev), &hc32f460_tmra_ops,
+                              &tmra_opaque[i], tmra_names[i],
+                              HC32F460_TMRA_SPACING);
+        memory_region_add_subregion(sys_mem, tmra_bases[i], &s->tmra[i]);
+
+        s->tmra_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                         hc32f460_tmra_tick,
+                                         &tmra_opaque[i]);
+    }
+
+    /* ── DMA (2 units) ─────────────────────────────────────── */
+    {
+        static const uint32_t dma_bases[HC32F460_NUM_DMA] = {
+            HC32F460_DMA1_BASE, HC32F460_DMA2_BASE,
+        };
+        static const char *dma_names[HC32F460_NUM_DMA] = {
+            "hc32f460.dma1", "hc32f460.dma2",
+        };
+        for (int i = 0; i < HC32F460_NUM_DMA; i++) {
+            dma_opaque[i].index = i;
+            dma_opaque[i].soc = s;
+            memory_region_init_io(&s->dma[i], OBJECT(dev), &hc32f460_dma_ops,
+                                  &dma_opaque[i], dma_names[i],
+                                  HC32F460_DMA_SIZE);
+            memory_region_add_subregion(sys_mem, dma_bases[i], &s->dma[i]);
+        }
+    }
+
+    /* ── ADC (2 units) ─────────────────────────────────────── */
+    {
+        static const uint32_t adc_bases[HC32F460_NUM_ADC] = {
+            HC32F460_ADC1_BASE, HC32F460_ADC2_BASE,
+        };
+        static const char *adc_names[HC32F460_NUM_ADC] = {
+            "hc32f460.adc1", "hc32f460.adc2",
+        };
+        for (int i = 0; i < HC32F460_NUM_ADC; i++) {
+            adc_opaque[i].index = i;
+            adc_opaque[i].soc = s;
+            memory_region_init_io(&s->adc[i], OBJECT(dev), &hc32f460_adc_ops,
+                                  &adc_opaque[i], adc_names[i],
+                                  HC32F460_ADC_SIZE);
+            memory_region_add_subregion(sys_mem, adc_bases[i], &s->adc[i]);
+        }
     }
 
     /* ── Catch-all for unmodeled peripheral space ────────────── */

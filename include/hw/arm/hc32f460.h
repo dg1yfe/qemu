@@ -61,6 +61,29 @@
 #define HC32F460_TMR6_REG_SIZE  0x90            /* 36 registers per unit */
 #define HC32F460_NUM_TMR6       3
 
+#define HC32F460_TMRA_1_BASE    0x40015000
+#define HC32F460_TMRA_2_BASE    0x40015400
+#define HC32F460_TMRA_3_BASE    0x40015800
+#define HC32F460_TMRA_4_BASE    0x40015C00
+#define HC32F460_TMRA_5_BASE    0x40016000
+#define HC32F460_TMRA_6_BASE    0x40016400
+#define HC32F460_TMRA_SPACING   0x400
+#define HC32F460_TMRA_REG_SIZE  0x160           /* CNTER through PCONR8 */
+#define HC32F460_NUM_TMRA       6
+
+#define HC32F460_DMA1_BASE      0x40053000
+#define HC32F460_DMA2_BASE      0x40053400
+#define HC32F460_DMA_SIZE       0x400           /* 1 KB per unit */
+#define HC32F460_DMA_REG_SIZE   0x140           /* global + 4 channels */
+#define HC32F460_NUM_DMA        2
+#define HC32F460_DMA_NUM_CH     4               /* channels per unit */
+
+#define HC32F460_ADC1_BASE      0x40040000
+#define HC32F460_ADC2_BASE      0x40040400
+#define HC32F460_ADC_SIZE       0x400           /* 1 KB per unit */
+#define HC32F460_ADC_REG_SIZE   0x80            /* registers through DR15 */
+#define HC32F460_NUM_ADC        2
+
 #define HC32F460_CMU_BASE       0x40054000
 #define HC32F460_CMU_SIZE       0x430           /* covers PLL + XTAL cfg */
 
@@ -144,8 +167,28 @@ struct HC32F460State {
     uint32_t tmr6_regs[HC32F460_NUM_TMR6][HC32F460_TMR6_REG_SIZE / 4];
     QEMUTimer *tmr6_timer[HC32F460_NUM_TMR6];
 
+    /* TimerA (6 units) — byte-level backing store (mixed 8/16-bit regs) */
+    MemoryRegion tmra[HC32F460_NUM_TMRA];
+    uint8_t tmra_regs[HC32F460_NUM_TMRA][HC32F460_TMRA_REG_SIZE];
+    QEMUTimer *tmra_timer[HC32F460_NUM_TMRA];
+
+    /* DMA (2 units, 4 channels each) */
+    MemoryRegion dma[HC32F460_NUM_DMA];
+    uint32_t dma_regs[HC32F460_NUM_DMA][HC32F460_DMA_REG_SIZE / 4];
+
+    /* ADC (2 units) */
+    MemoryRegion adc[HC32F460_NUM_ADC];
+    uint32_t adc_regs[HC32F460_NUM_ADC][HC32F460_ADC_REG_SIZE / 4];
+
     /* NVIC IRQ input lines (cached for peripheral→NVIC signaling) */
     qemu_irq nvic_irq[HC32F460_NUM_IRQ];
 };
+
+/**
+ * Signal DMA Block Transfer Complete without performing a transfer.
+ * Sets the BTC flag in INTSTAT1 and fires the corresponding INTC
+ * source so the firmware's DMA-complete ISR runs.
+ */
+void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel);
 
 #endif /* HW_ARM_HC32F460_H */
