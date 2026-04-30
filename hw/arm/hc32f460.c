@@ -45,6 +45,59 @@ static const MemoryRegionOps hc32f460_efm_ops = {
     .impl.max_access_size = 4,
 };
 
+/* ── AOS (Advanced Operating System — event routing) ────────────
+ *
+ * Routes internal events between peripherals (e.g., TMRA overflow
+ * → ADC trigger, ADC complete → DMA trigger).  Register layout:
+ *   0x00  INTSFTTRG     Software trigger (write-only)
+ *   0x04  DCU_TRGSEL1-4 DCU trigger selects
+ *   0x14  DMA1_TRGSEL0-3
+ *   0x24  DMA2_TRGSEL0-3
+ *   0x34  DMA_RC_TRGSEL
+ *   0x38  TMR6_TRGSEL0-1
+ *   0x40  TMR0_TRGSEL
+ *   0x44  PEVNT_TRGSEL12-34
+ *   0x4C  TMRA_TRGSEL0-1
+ *   0x54  OTS_TRGSEL
+ *   0x58  ADC1_TRGSEL0-1
+ *   0x60  ADC2_TRGSEL0-1
+ *   0x68  COMTRG1-2
+ *   0x100+ PEVNT port event registers
+ *
+ * For emulation: read/write store lets firmware configure routing.
+ * The actual event dispatch is handled by timer/ADC callbacks directly.
+ */
+
+static uint64_t hc32f460_aos_read(void *opaque, hwaddr offset, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_AOS_SIZE) {
+        uint32_t val = 0;
+        memcpy(&val, &s->aos_regs[offset], size);
+        return val;
+    }
+    return 0;
+}
+
+static void hc32f460_aos_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    if (offset + size <= HC32F460_AOS_SIZE) {
+        memcpy(&s->aos_regs[offset], &value, size);
+    }
+}
+
+static const MemoryRegionOps hc32f460_aos_ops = {
+    .read = hc32f460_aos_read,
+    .write = hc32f460_aos_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
 /* ── SRAMC (SRAM Controller) ────────────────────────────────────
  *
  * Stores writes and returns them on read so firmware can verify
@@ -1173,10 +1226,15 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), errp);
     if (*errp) return;
 
-    /* ── EFM ─────────────────────────────────────────────────── */
+    /* ── EFM (0x40010400, 0x400) ────────────────────────────────── */
     memory_region_init_io(&s->efm, OBJECT(dev), &hc32f460_efm_ops,
                           s, "hc32f460.efm", HC32F460_EFM_SIZE);
     memory_region_add_subregion(sys_mem, HC32F460_EFM_BASE, &s->efm);
+
+    /* ── AOS (0x40010800, 0x400) ────────────────────────────────── */
+    memory_region_init_io(&s->aos, OBJECT(dev), &hc32f460_aos_ops,
+                          s, "hc32f460.aos", HC32F460_AOS_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_AOS_BASE, &s->aos);
 
     /* ── SRAMC ──────────────────────────────────────────────── */
     memory_region_init_io(&s->sramc, OBJECT(dev), &hc32f460_sramc_ops,

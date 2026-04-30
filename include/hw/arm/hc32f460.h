@@ -27,8 +27,11 @@
 #define HC32F460_SRAM12_SIZE    (128 * 1024)    /* 128 KB */
 
 /* ── Peripheral base addresses ───────────────────────────────────── */
-#define HC32F460_EFM_BASE       0x40010000
-#define HC32F460_EFM_SIZE       0x1000
+#define HC32F460_EFM_BASE       0x40010400
+#define HC32F460_EFM_SIZE       0x400
+
+#define HC32F460_AOS_BASE       0x40010800
+#define HC32F460_AOS_SIZE       0x400
 
 #define HC32F460_USART1_BASE    0x4001D000
 #define HC32F460_USART2_BASE    0x4001D400
@@ -133,6 +136,7 @@ struct HC32F460State {
 
     /* Peripherals */
     MemoryRegion efm;
+    MemoryRegion aos;
     MemoryRegion sramc;
     MemoryRegion cmu;
     MemoryRegion intc;
@@ -144,6 +148,9 @@ struct HC32F460State {
 
     /* INTC register backing store: 128 SEL registers */
     uint32_t intc_sel[128];
+
+    /* AOS backing store (event routing trigger select registers) */
+    uint8_t aos_regs[HC32F460_AOS_SIZE];
 
     /* CMU backing store (initialized to 0xFF — all clocks ready) */
     uint8_t cmu_regs[HC32F460_CMU_SIZE];
