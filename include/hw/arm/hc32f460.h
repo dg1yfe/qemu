@@ -87,6 +87,12 @@
 #define HC32F460_ADC_REG_SIZE   0x80            /* registers through DR15 */
 #define HC32F460_NUM_ADC        2
 
+#define HC32F460_I2C1_BASE      0x4004E000
+#define HC32F460_I2C2_BASE      0x4004E400
+#define HC32F460_I2C3_BASE      0x4004E800
+#define HC32F460_I2C_SIZE       0x40            /* per unit register space */
+#define HC32F460_NUM_I2C        3
+
 #define HC32F460_CMU_BASE       0x40054000
 #define HC32F460_CMU_SIZE       0x430           /* covers PLL + XTAL cfg */
 
@@ -145,6 +151,7 @@ struct HC32F460State {
     MemoryRegion pwc;           /* PWC: FCG clock gates */
     MemoryRegion pwc_ctrl;      /* PWC: FPRC + power config */
     MemoryRegion usart[HC32F460_NUM_USART];
+    MemoryRegion i2c[HC32F460_NUM_I2C];
 
     /* INTC register backing store: 128 SEL registers */
     uint32_t intc_sel[128];
@@ -169,6 +176,9 @@ struct HC32F460State {
     uint32_t usart_cr3[HC32F460_NUM_USART];
     uint32_t usart_pr[HC32F460_NUM_USART];
 
+    /* I2C register backing store (3 units × 0x40 bytes) */
+    uint8_t i2c_regs[HC32F460_NUM_I2C][HC32F460_I2C_SIZE];
+
     /* Timer6 (3 units) */
     MemoryRegion tmr6[HC32F460_NUM_TMR6];
     uint32_t tmr6_regs[HC32F460_NUM_TMR6][HC32F460_TMR6_REG_SIZE / 4];
@@ -191,10 +201,32 @@ struct HC32F460State {
     qemu_irq nvic_irq[HC32F460_NUM_IRQ];
 };
 
+/* ── Forward declarations for attached devices ─────────────────── */
+struct AT24C02State;
+
+/* ── Public API for world model ─────────────────────────────────── */
+
+/**
+ * Attach an AT24C02 EEPROM slave to the I2C bus.  Called by the board
+ * model after initializing the EEPROM device.
+ */
+void hc32f460_i2c_attach_eeprom(struct AT24C02State *eeprom);
+
+/**
+ * Trigger a DMA channel transfer.  The DMA model reads SAR/DAR/DTCTL
+ * from the channel's configured registers, performs the block copy in
+ * the QEMU system address space, sets the BTC flag, and fires the
+ * corresponding INTC source.
+ *
+ * This is the primary mechanism: peripheral hardware (ADC completion,
+ * timer event via AOS) calls this to initiate the DMA transfer.
+ */
+void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel);
+
 /**
  * Signal DMA Block Transfer Complete without performing a transfer.
- * Sets the BTC flag in INTSTAT1 and fires the corresponding INTC
- * source so the firmware's DMA-complete ISR runs.
+ * Optional shortcut for the world model when it has already written
+ * data directly to the destination buffer and just needs the interrupt.
  */
 void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel);
 

@@ -11,6 +11,7 @@
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/arm/hc32f460.h"
+#include "hw/arm/at24c02.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/core/qdev-clock.h"
@@ -43,6 +44,9 @@ static void uswb11a2_cpu_reset(void *opaque)
     cpu_reset(CPU(cpu));
 }
 
+/* AT24C02 EEPROM instance (board-level, file-backed) */
+static AT24C02State eeprom;
+
 static void uswb11a2_init(MachineState *machine)
 {
     DeviceState *dev;
@@ -65,6 +69,10 @@ static void uswb11a2_init(MachineState *machine)
     qdev_connect_clock_in(dev, "refclk", refclk);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     soc = HC32F460_SOC(dev);
+
+    /* Initialize AT24C02 EEPROM (I2C address 0x50, file-backed) */
+    at24c02_init(&eeprom, "eeprom.bin", 0x50);
+    hc32f460_i2c_attach_eeprom(&eeprom);
 
     /* Load firmware directly into flash RAM, bypassing ROM blob mechanism.
      * armv7m_load_kernel uses load_image_targphys_as which creates a ROM

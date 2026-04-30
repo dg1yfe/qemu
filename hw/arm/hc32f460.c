@@ -777,6 +777,13 @@ static const MemoryRegionOps hc32f460_tmr6_ops = {
 /* INTSTAT1 / INTCLR1 bits */
 #define DMA_INTSTAT1_BTC_POS  16
 
+/* Per-channel register base: 0x40 + channel * 0x40 */
+#define DMA_CH_BASE(ch)   (0x40 + (ch) * 0x40)
+#define DMA_CH_SAR(ch)    (DMA_CH_BASE(ch) + 0x00)
+#define DMA_CH_DAR(ch)    (DMA_CH_BASE(ch) + 0x04)
+#define DMA_CH_DTCTL(ch)  (DMA_CH_BASE(ch) + 0x08)
+#define DMA_CH_CHCTL(ch)  (DMA_CH_BASE(ch) + 0x1C)
+
 /* INTC source IDs for DMA BTC (Block Transfer Complete) */
 static const int dma_src_btc[HC32F460_NUM_DMA][HC32F460_DMA_NUM_CH] = {
     { 40, 41, 42, 43 },    /* DMA1 channels 0-3 */
@@ -843,9 +850,9 @@ static const MemoryRegionOps hc32f460_dma_ops = {
 /**
  * hc32f460_dma_fire_btc - Signal DMA Block Transfer Complete for a channel.
  *
- * Sets the BTC flag in INTSTAT1 and fires the corresponding INTC source
- * without performing a transfer.  Use when the world model has already
- * written data directly to the destination buffer.
+ * Optional shortcut: sets the BTC flag in INTSTAT1 and fires the
+ * corresponding INTC source without performing a transfer.  Use when the
+ * world model has already written data directly to the destination buffer.
  */
 void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel)
 {
@@ -857,6 +864,88 @@ void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel)
         (1u << (DMA_INTSTAT1_BTC_POS + channel));
     /* Fire INTC source */
     hc32f460_intc_fire_source(s, dma_src_btc[dma_unit][channel]);
+}
+
+/**
+ * hc32f460_dma_trigger_channel - Trigger a DMA channel to perform its
+ * configured block transfer.
+ *
+ * Reads SAR, DAR, DTCTL, CHCTL from the channel's registers, performs the
+ * memory copy in the system address space, then signals BTC.  This is the
+ * primary mechanism used by peripheral hardware (ADC complete → DMA).
+ *
+ * CHCTL.HSIZE: 00=8-bit, 01=16-bit, 10=32-bit
+ * CHCTL.SINC:  00=fixed, 01=increment, 10=decrement
+ * CHCTL.DINC:  00=fixed, 01=increment, 10=decrement
+ * DTCTL.BLKSIZE[9:0]: number of data units per block
+ */
+void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel)
+{
+    if (dma_unit >= HC32F460_NUM_DMA || channel >= HC32F460_DMA_NUM_CH) {
+        return;
+    }
+
+    uint32_t *regs = s->dma_regs[dma_unit];
+
+    /* Check DMA enabled and channel enabled */
+    if (!(regs[DMA_EN / 4] & 1)) {
+        return;
+    }
+    if (!(regs[DMA_CHEN / 4] & (1u << channel))) {
+        return;
+    }
+
+    /* Per-channel register offsets */
+    uint32_t sar   = regs[DMA_CH_SAR(channel) / 4];
+    uint32_t dar   = regs[DMA_CH_DAR(channel) / 4];
+    uint32_t dtctl = regs[DMA_CH_DTCTL(channel) / 4];
+    uint32_t chctl = regs[DMA_CH_CHCTL(channel) / 4];
+
+    uint32_t blksize = dtctl & 0x3FF;  /* BLKSIZE[9:0] */
+    if (blksize == 0) {
+        blksize = 1;
+    }
+
+    /* Data width from HSIZE */
+    uint32_t hsize = (chctl >> 8) & 0x3;
+    uint32_t unit_bytes;
+    switch (hsize) {
+    case 0:  unit_bytes = 1; break;
+    case 1:  unit_bytes = 2; break;
+    default: unit_bytes = 4; break;
+    }
+
+    /* Address increment mode */
+    uint32_t sinc = chctl & 0x3;        /* SINC[1:0] */
+    uint32_t dinc = (chctl >> 2) & 0x3; /* DINC[1:0] */
+
+    int32_t src_step = 0, dst_step = 0;
+    if (sinc == 1) src_step = (int32_t)unit_bytes;
+    else if (sinc == 2) src_step = -(int32_t)unit_bytes;
+    if (dinc == 1) dst_step = (int32_t)unit_bytes;
+    else if (dinc == 2) dst_step = -(int32_t)unit_bytes;
+
+    /* Perform the block copy through the system address space */
+    MemoryRegion *sys_mem = get_system_memory();
+    AddressSpace *as = NULL;
+
+    /* Use the CPU's address space for proper memory region routing */
+    as = &address_space_memory;
+
+    for (uint32_t i = 0; i < blksize; i++) {
+        uint8_t buf[4];
+        address_space_read(as, sar, MEMTXATTRS_UNSPECIFIED,
+                           buf, unit_bytes);
+        address_space_write(as, dar, MEMTXATTRS_UNSPECIFIED,
+                            buf, unit_bytes);
+        sar += src_step;
+        dar += dst_step;
+    }
+
+    (void)sys_mem;  /* suppress unused warning */
+
+    /* Signal Block Transfer Complete */
+    hc32f460_dma_fire_btc(s, dma_unit, channel);
 }
 
 /* ── ADC (2 units) ──────────────────────────────────────────────────
@@ -1123,6 +1212,320 @@ static const MemoryRegionOps hc32f460_tmra_ops = {
     .impl.max_access_size = 4,
 };
 
+/* ── I2C (3 units) ──────────────────────────────────────────────────
+ *
+ * HC32F460 I2C controller.  The wallbox firmware uses I2C for:
+ *   - AT24C02 EEPROM (configuration storage)
+ *   - MFRC522 RFID reader (at I2C address 0x50)
+ *
+ * Register layout (from CM_I2C_TypeDef):
+ *   0x00  CR1    Control register 1
+ *   0x04  CR2    Control register 2
+ *   0x08  CR3    Control register 3 (slave address, 10-bit mode)
+ *   0x0C  CR4    Control register 4
+ *   0x10  SLR0   Slave address register 0
+ *   0x14  SLR1   Slave address register 1
+ *   0x18  SLTR   SCL timing register
+ *   0x1C  SR     Status register (read-only)
+ *   0x20  CLR    Status clear (write-only)
+ *   0x24  DTR    Data transmit register (8-bit, write-only)
+ *   0x28  DRR    Data receive register (8-bit, read-only)
+ *   0x2C  CCR    Clock control register
+ *   0x30  FLTR   Filter register
+ *
+ * For emulation: SR reports bus-free + TX-empty to prevent firmware
+ * from blocking.  Read/write store for configuration registers.
+ */
+
+#include "hw/arm/at24c02.h"
+
+/* I2C register offsets */
+#define I2C_CR1   0x00
+#define I2C_CR2   0x04
+#define I2C_CR3   0x08
+#define I2C_CR4   0x0C
+#define I2C_SLR0  0x10
+#define I2C_SLR1  0x14
+#define I2C_SLTR  0x18
+#define I2C_SR    0x1C
+#define I2C_CLR   0x20
+#define I2C_DTR   0x24
+#define I2C_DRR   0x28
+#define I2C_CCR   0x2C
+#define I2C_FLTR  0x30
+
+/* CR1 bits */
+#define I2C_CR1_PE       (1u << 0)   /* Peripheral enable */
+#define I2C_CR1_RESTART  (1u << 7)   /* Repeated START enable */
+#define I2C_CR1_START    (1u << 8)   /* Generate START condition */
+#define I2C_CR1_STOP     (1u << 9)   /* Generate STOP condition */
+#define I2C_CR1_ACK      (1u << 10)  /* ACK config: 0=ACK, 1=NACK */
+
+/* SR flags */
+#define I2C_SR_STARTF   (1u << 0)   /* START condition generated */
+#define I2C_SR_TENDF    (1u << 3)   /* Transfer end (byte TX complete) */
+#define I2C_SR_STOPF    (1u << 4)   /* STOP condition generated */
+#define I2C_SR_RFULLF   (1u << 6)   /* RX buffer full */
+#define I2C_SR_TEMPTYF  (1u << 7)   /* TX buffer empty */
+#define I2C_SR_ARLOF    (1u << 9)   /* Arbitration lost */
+#define I2C_SR_ACKRF    (1u << 10)  /* ACK received (0=ACK from slave, 1=NACK) */
+#define I2C_SR_NACKF    (1u << 12)  /* NACK detected */
+#define I2C_SR_MSL      (1u << 16)  /* Master mode */
+#define I2C_SR_BUSY     (1u << 17)  /* Bus busy */
+#define I2C_SR_TRA      (1u << 18)  /* Transmitter mode */
+
+typedef struct {
+    int index;
+    HC32F460State *soc;
+} I2COpaque;
+
+static I2COpaque i2c_opaque[HC32F460_NUM_I2C];
+
+/* ── I2C bus signal-level operations ─────────────────────────────
+ *
+ * The controller drives SCL/SDA to attached slaves.  Currently one
+ * EEPROM slave is supported; set via hc32f460_i2c_attach_eeprom().
+ */
+
+static AT24C02State *i2c_eeprom = NULL;
+
+void hc32f460_i2c_attach_eeprom(AT24C02State *eeprom);
+void hc32f460_i2c_attach_eeprom(AT24C02State *eeprom)
+{
+    i2c_eeprom = eeprom;
+}
+
+/* Drive START: SDA falls while SCL high */
+static void i2c_bus_start(void)
+{
+    if (i2c_eeprom) {
+        at24c02_set_sda(i2c_eeprom, true);
+        at24c02_set_scl(i2c_eeprom, true);
+        at24c02_set_sda(i2c_eeprom, false);  /* START */
+        at24c02_set_scl(i2c_eeprom, false);
+    }
+}
+
+/* Drive STOP: SDA rises while SCL high */
+static void i2c_bus_stop(void)
+{
+    if (i2c_eeprom) {
+        at24c02_set_sda(i2c_eeprom, false);
+        at24c02_set_scl(i2c_eeprom, true);
+        at24c02_set_sda(i2c_eeprom, true);   /* STOP */
+    }
+}
+
+/* Transmit byte, return true if slave ACK'd */
+static bool i2c_bus_tx_byte(uint8_t data)
+{
+    if (!i2c_eeprom) {
+        return false;
+    }
+
+    for (int i = 7; i >= 0; i--) {
+        at24c02_set_sda(i2c_eeprom, (data >> i) & 1);
+        at24c02_set_scl(i2c_eeprom, true);   /* Rising: slave samples */
+        at24c02_set_scl(i2c_eeprom, false);  /* Falling: slave updates */
+    }
+
+    /* 9th clock: read ACK */
+    at24c02_set_sda(i2c_eeprom, true);       /* Release SDA */
+    at24c02_set_scl(i2c_eeprom, true);
+    bool ack = !at24c02_get_sda(i2c_eeprom); /* ACK = SDA low */
+    at24c02_set_scl(i2c_eeprom, false);
+
+    return ack;
+}
+
+/* Receive byte, master sends ACK or NACK */
+static uint8_t i2c_bus_rx_byte(bool send_ack)
+{
+    uint8_t data = 0;
+
+    if (!i2c_eeprom) {
+        return 0xFF;
+    }
+
+    at24c02_set_sda(i2c_eeprom, true);  /* Release for slave to drive */
+    for (int i = 7; i >= 0; i--) {
+        at24c02_set_scl(i2c_eeprom, true);
+        if (at24c02_get_sda(i2c_eeprom)) {
+            data |= (1 << i);
+        }
+        at24c02_set_scl(i2c_eeprom, false);
+    }
+
+    /* 9th clock: master ACK/NACK */
+    at24c02_set_sda(i2c_eeprom, !send_ack);
+    at24c02_set_scl(i2c_eeprom, true);
+    at24c02_set_scl(i2c_eeprom, false);
+    at24c02_set_sda(i2c_eeprom, true);
+
+    return data;
+}
+
+/* ── I2C controller register model ──────────────────────────────── */
+
+static uint32_t i2c_get_sr(HC32F460State *s, int idx)
+{
+    uint32_t sr;
+    memcpy(&sr, &s->i2c_regs[idx][I2C_SR], sizeof(sr));
+    return sr;
+}
+
+static void i2c_set_sr(HC32F460State *s, int idx, uint32_t sr)
+{
+    memcpy(&s->i2c_regs[idx][I2C_SR], &sr, sizeof(sr));
+}
+
+static uint32_t i2c_get_cr1(HC32F460State *s, int idx)
+{
+    uint32_t cr1;
+    memcpy(&cr1, &s->i2c_regs[idx][I2C_CR1], sizeof(cr1));
+    return cr1;
+}
+
+static void i2c_set_cr1(HC32F460State *s, int idx, uint32_t cr1)
+{
+    memcpy(&s->i2c_regs[idx][I2C_CR1], &cr1, sizeof(cr1));
+}
+
+static bool i2c_in_read[HC32F460_NUM_I2C];
+
+static uint64_t hc32f460_i2c_read(void *opaque, hwaddr offset, unsigned size)
+{
+    I2COpaque *c = opaque;
+    HC32F460State *s = c->soc;
+    int idx = c->index;
+
+    switch (offset) {
+    case I2C_SR: {
+        uint32_t sr = i2c_get_sr(s, idx);
+        sr |= I2C_SR_TEMPTYF;  /* Always ready to transmit */
+        return sr;
+    }
+    case I2C_DRR: {
+        uint32_t sr = i2c_get_sr(s, idx);
+        uint8_t drr = s->i2c_regs[idx][I2C_DRR];
+        sr &= ~I2C_SR_RFULLF;
+        i2c_set_sr(s, idx, sr);
+
+        /* If in read mode, pre-fetch next byte from slave */
+        if (i2c_in_read[idx]) {
+            uint32_t cr1 = i2c_get_cr1(s, idx);
+            bool send_ack = !(cr1 & I2C_CR1_ACK);
+            uint8_t rx = i2c_bus_rx_byte(send_ack);
+            s->i2c_regs[idx][I2C_DRR] = rx;
+            sr = i2c_get_sr(s, idx);
+            sr |= I2C_SR_RFULLF;
+            i2c_set_sr(s, idx, sr);
+        }
+        return drr;
+    }
+    default:
+        if (offset + size <= HC32F460_I2C_SIZE) {
+            uint32_t val = 0;
+            memcpy(&val, &s->i2c_regs[idx][offset], size);
+            return val;
+        }
+        return 0;
+    }
+}
+
+static void hc32f460_i2c_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    I2COpaque *c = opaque;
+    HC32F460State *s = c->soc;
+    int idx = c->index;
+
+    switch (offset) {
+    case I2C_CR1: {
+        uint32_t old_cr1 = i2c_get_cr1(s, idx);
+        uint32_t new_cr1 = (uint32_t)value;
+        uint32_t sr = i2c_get_sr(s, idx);
+
+        memcpy(&s->i2c_regs[idx][I2C_CR1], &value, size);
+
+        /* START requested */
+        if ((new_cr1 & I2C_CR1_START) && !(old_cr1 & I2C_CR1_START)) {
+            i2c_bus_start();
+            sr |= I2C_SR_STARTF | I2C_SR_MSL | I2C_SR_BUSY;
+            i2c_in_read[idx] = false;
+            new_cr1 &= ~I2C_CR1_START;
+            i2c_set_cr1(s, idx, new_cr1);
+        }
+
+        /* STOP requested */
+        if ((new_cr1 & I2C_CR1_STOP) && !(old_cr1 & I2C_CR1_STOP)) {
+            i2c_bus_stop();
+            sr |= I2C_SR_STOPF;
+            sr &= ~(I2C_SR_MSL | I2C_SR_BUSY | I2C_SR_TRA);
+            i2c_in_read[idx] = false;
+            new_cr1 &= ~I2C_CR1_STOP;
+            i2c_set_cr1(s, idx, new_cr1);
+        }
+
+        i2c_set_sr(s, idx, sr);
+        break;
+    }
+
+    case I2C_CLR: {
+        uint32_t sr = i2c_get_sr(s, idx);
+        sr &= ~((uint32_t)value);
+        i2c_set_sr(s, idx, sr);
+        break;
+    }
+
+    case I2C_DTR: {
+        uint8_t byte = (uint8_t)value;
+        bool ack = i2c_bus_tx_byte(byte);
+        uint32_t sr = i2c_get_sr(s, idx);
+
+        sr |= I2C_SR_TENDF | I2C_SR_TRA;
+        if (ack) {
+            sr &= ~(I2C_SR_ACKRF | I2C_SR_NACKF);
+        } else {
+            sr |= I2C_SR_ACKRF | I2C_SR_NACKF;
+        }
+
+        /* Address byte with R bit → switch to receiver mode */
+        if (ack && (byte & 1)) {
+            i2c_in_read[idx] = true;
+            uint32_t cr1 = i2c_get_cr1(s, idx);
+            bool send_ack = !(cr1 & I2C_CR1_ACK);
+            uint8_t rx = i2c_bus_rx_byte(send_ack);
+            s->i2c_regs[idx][I2C_DRR] = rx;
+            sr |= I2C_SR_RFULLF;
+            sr &= ~I2C_SR_TRA;
+        }
+
+        i2c_set_sr(s, idx, sr);
+        break;
+    }
+
+    case I2C_SR:
+    case I2C_DRR:
+        /* Read-only registers */
+        break;
+
+    default:
+        if (offset + size <= HC32F460_I2C_SIZE) {
+            memcpy(&s->i2c_regs[idx][offset], &value, size);
+        }
+        break;
+    }
+}
+
+static const MemoryRegionOps hc32f460_i2c_ops = {
+    .read = hc32f460_i2c_read,
+    .write = hc32f460_i2c_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
 /* ── SoC initialization ─────────────────────────────────────────── */
 
 static const uint32_t usart_bases[HC32F460_NUM_USART] = {
@@ -1347,6 +1750,24 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
                                   &adc_opaque[i], adc_names[i],
                                   HC32F460_ADC_SIZE);
             memory_region_add_subregion(sys_mem, adc_bases[i], &s->adc[i]);
+        }
+    }
+
+    /* ── I2C (3 units) ─────────────────────────────────────── */
+    {
+        static const uint32_t i2c_bases[HC32F460_NUM_I2C] = {
+            HC32F460_I2C1_BASE, HC32F460_I2C2_BASE, HC32F460_I2C3_BASE,
+        };
+        static const char *i2c_names[HC32F460_NUM_I2C] = {
+            "hc32f460.i2c1", "hc32f460.i2c2", "hc32f460.i2c3",
+        };
+        for (int i = 0; i < HC32F460_NUM_I2C; i++) {
+            i2c_opaque[i].index = i;
+            i2c_opaque[i].soc = s;
+            memory_region_init_io(&s->i2c[i], OBJECT(dev), &hc32f460_i2c_ops,
+                                  &i2c_opaque[i], i2c_names[i],
+                                  HC32F460_I2C_SIZE);
+            memory_region_add_subregion(sys_mem, i2c_bases[i], &s->i2c[i]);
         }
     }
 
