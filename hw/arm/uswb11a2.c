@@ -56,7 +56,8 @@ static void uswb11a2_init(MachineState *machine)
     gchar *buf = NULL;
     gsize buf_len;
 
-    /* Create clocks */
+    /* Create clocks — armv7m uses this for SysTick.
+     * Real HCLK = 160 MHz, SysTick LOAD = 159999 → 1 ms FreeRTOS tick. */
     sysclk = clock_new(OBJECT(machine), "SYSCLK");
     clock_set_hz(sysclk, HC32F460_SYSCLK_FRQ);
 

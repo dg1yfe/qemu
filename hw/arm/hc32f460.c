@@ -664,10 +664,21 @@ static const MemoryRegionOps hc32f460_usart_ops = {
 #define TMR6_ICONR  0x54
 #define TMR6_STFLR  0x70
 
-/* GCONR bits */
+/* GCONR bits (from HC32F460 SVD / hc32f460.h):
+ *   Bit 0:    START
+ *   Bits 3:1: MODE (0=sawtooth, 4=triangle_A, 5=triangle_B)
+ *   Bits 6:4: CKDIV (0=/1, 1=/2, 2=/4, 3=/8, 4=/16, 5=/64, 6=/256, 7=/1024)
+ *   Bit 8:    DIR
+ */
 #define TMR6_GCONR_START    (1u << 0)
+#define TMR6_GCONR_MODE_POS 1
+#define TMR6_GCONR_MODE_MSK (0x7u << TMR6_GCONR_MODE_POS)
 #define TMR6_GCONR_CKDIV_POS 4
-#define TMR6_GCONR_CKDIV_MSK (0xFu << TMR6_GCONR_CKDIV_POS)
+#define TMR6_GCONR_CKDIV_MSK (0x7u << TMR6_GCONR_CKDIV_POS)
+
+#define TMR6_MD_SAWTOOTH    0
+#define TMR6_MD_TRIANGLE_A  4
+#define TMR6_MD_TRIANGLE_B  5
 
 /* ICONR bits */
 #define TMR6_ICONR_INTENA    (1u << 0)    /* Compare match A */
@@ -735,14 +746,20 @@ static void hc32f460_tmr6_tick(void *opaque)
     uint32_t ckdiv_field = (gconr & TMR6_GCONR_CKDIV_MSK) >> TMR6_GCONR_CKDIV_POS;
     uint32_t ckdiv = (ckdiv_field < ARRAY_SIZE(tmr6_ckdiv_table))
                      ? tmr6_ckdiv_table[ckdiv_field] : 1;
-    int64_t clk_hz = clock_get_hz(s->sysclk);
-    if (clk_hz == 0) {
-        clk_hz = HC32F460_SYSCLK_FRQ;
+    uint32_t mode = (gconr & TMR6_GCONR_MODE_MSK) >> TMR6_GCONR_MODE_POS;
+
+    /* Timer6 is clocked from PCLK0.  Triangle mode period = 2×PERAR,
+     * sawtooth mode period = PERAR+1. */
+    int64_t period_ticks;
+    if (mode == TMR6_MD_TRIANGLE_A || mode == TMR6_MD_TRIANGLE_B) {
+        period_ticks = (int64_t)perar * 2;
+    } else {
+        period_ticks = (int64_t)(perar + 1);
     }
 
-    int64_t period_ns = ((int64_t)(perar + 1) * ckdiv * 1000000000LL) / clk_hz;
-    if (period_ns < 100000) {
-        period_ns = 1000000;  /* floor at 1 ms */
+    int64_t period_ns = (period_ticks * ckdiv * 1000000000LL) / HC32F460_PCLK0_FRQ;
+    if (period_ns < 1000) {
+        period_ns = 1000;  /* floor at 1 µs */
     }
 
     timer_mod(s->tmr6_timer[idx],
@@ -756,19 +773,33 @@ static void hc32f460_tmr6_update_timer(HC32F460State *s, int idx)
     uint32_t perar = regs[TMR6_PERAR / 4];
 
     if (gconr & TMR6_GCONR_START) {
+        /* Only schedule QEMU timer if interrupts are enabled — units
+         * with no interrupt (e.g. Timer6 Unit 3 as capture clock) are
+         * free-running hardware counters, not periodic event sources. */
+        uint32_t iconr = s->tmr6_regs[idx][TMR6_ICONR / 4];
+        if (!(iconr & (TMR6_ICONR_INTENOVF | TMR6_ICONR_INTENUDF
+                       | TMR6_ICONR_INTENA))) {
+            timer_del(s->tmr6_timer[idx]);
+            return;
+        }
+
         uint32_t ckdiv_field = (gconr & TMR6_GCONR_CKDIV_MSK)
                                >> TMR6_GCONR_CKDIV_POS;
         uint32_t ckdiv = (ckdiv_field < ARRAY_SIZE(tmr6_ckdiv_table))
                          ? tmr6_ckdiv_table[ckdiv_field] : 1;
-        int64_t clk_hz = clock_get_hz(s->sysclk);
-        if (clk_hz == 0) {
-            clk_hz = HC32F460_SYSCLK_FRQ;
+        uint32_t mode = (gconr & TMR6_GCONR_MODE_MSK) >> TMR6_GCONR_MODE_POS;
+
+        int64_t period_ticks;
+        if (mode == TMR6_MD_TRIANGLE_A || mode == TMR6_MD_TRIANGLE_B) {
+            period_ticks = (int64_t)perar * 2;
+        } else {
+            period_ticks = (int64_t)(perar + 1);
         }
 
-        int64_t period_ns = ((int64_t)(perar + 1) * ckdiv * 1000000000LL)
-                            / clk_hz;
-        if (period_ns < 100000) {
-            period_ns = 1000000;
+        int64_t period_ns = (period_ticks * ckdiv * 1000000000LL)
+                            / HC32F460_PCLK0_FRQ;
+        if (period_ns < 1000) {
+            period_ns = 1000;
         }
 
         timer_mod(s->tmr6_timer[idx],
@@ -813,6 +844,14 @@ static void hc32f460_tmr6_write(void *opaque, hwaddr offset,
         break;
     case TMR6_STFLR:
         /* Firmware writes 0 to clear flags — accept the write (already stored) */
+        break;
+    case TMR6_ICONR:
+        /* Interrupt enable changed — (re)evaluate timer scheduling.
+         * Firmware often writes GCONR (START) before ICONR, so the
+         * timer may not have started yet. */
+        if (s->tmr6_regs[idx][TMR6_GCONR / 4] & TMR6_GCONR_START) {
+            hc32f460_tmr6_update_timer(s, idx);
+        }
         break;
     case TMR6_PERAR:
         /* Period changed while running → update timer */

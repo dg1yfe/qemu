@@ -102,23 +102,29 @@
 #define HC32F460_NUM_IRQ        32
 
 /* ── Clock ───────────────────────────────────────────────────────── */
-/* Pre-PLL boot frequency (HRC/4 = 4 MHz, but QEMU armv7m needs a clock
- * for SysTick before firmware configures PLL — we use 20 MHz to keep
- * FreeRTOS tick timing in a reasonable range).
- *
- * After PLL init (system_clock_init @ 0x117dc):
+/* Clock tree after PLL init (system_clock_init @ 0x117dc):
  *   HRC 16 MHz → MPLL (M=2, N=40, P=2) → SYSCLK = 160 MHz
- *   HCLK  = SYSCLK/1 = 160 MHz (CPU core, instruction fetch/execute)
- *   PCLK0 = SYSCLK/1 = 160 MHz (Timer6, PWM)
- *   PCLK1 = SYSCLK/4 =  40 MHz (TimerA, USART, SPI, I2C)
+ *   CMU_SCFGR = 0x00022222:
+ *     HCLK  = SYSCLK/1 = 160 MHz  (CPU core, SysTick — LOAD=159999)
+ *     EXCLK = SYSCLK/1 = 160 MHz
+ *     PCLK0 = SYSCLK/4 =  40 MHz  (Timer6, PWM)
+ *     PCLK1 = SYSCLK/4 =  40 MHz  (TimerA, USART, SPI, I2C)
+ *     PCLK2 = SYSCLK/4 =  40 MHz
+ *     PCLK3 = SYSCLK/4 =  40 MHz
+ *     PCLK4 = SYSCLK/4 =  40 MHz
+ *
+ * HC32F460_SYSCLK_FRQ is passed to the armv7m model → drives SysTick.
+ * FreeRTOS configures SysTick after PLL init with LOAD=159999 (160 MHz).
  */
-#define HC32F460_SYSCLK_FRQ     (20 * 1000 * 1000)  /* 20 MHz (armv7m boot) */
+#define HC32F460_SYSCLK_FRQ     (160 * 1000 * 1000) /* 160 MHz (HCLK post-PLL) */
 
-/* PCLK1 after PLL: SYSCLK=160 MHz, /4 = 40 MHz nominal.
+/* PCLK0 = PCLK1 = SYSCLK/4 = 40 MHz nominal.
  * The internal HRC oscillator (16 MHz ±1%) is typically ~0.5% fast,
- * giving PCLK1 ≈ 40.2 MHz.  This ensures TMRA5 (triangle mode,
- * period=3998 clocks) produces >200 ADC samples per 50 Hz mains cycle,
+ * giving PCLK ≈ 40.2 MHz.  This affects both Timer6 (app tick) and
+ * TimerA5 (ADC trigger).  For TimerA5 in triangle mode (period=3998
+ * clocks), the +0.5% ensures >200 ADC samples per 50 Hz mains cycle,
  * which the firmware's rms_compute_final threshold requires. */
+#define HC32F460_PCLK0_FRQ     (40200000)           /* 40.2 MHz (PCLK0) */
 #define HC32F460_PCLK1_FRQ     (40200000)           /* 40.2 MHz (PCLK1) */
 
 /* ── QOM types ───────────────────────────────────────────────────── */
