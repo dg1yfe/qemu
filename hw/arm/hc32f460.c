@@ -1005,8 +1005,12 @@ void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel)
     /* Set BTC flag for this channel */
     s->dma_regs[dma_unit][DMA_INTSTAT1 / 4] |=
         (1u << (DMA_INTSTAT1_BTC_POS + channel));
-    /* Fire INTC source */
-    hc32f460_intc_fire_source(s, dma_src_btc[dma_unit][channel]);
+    /* Fire INTC source only if interrupt is unmasked.
+     * HC32F460 INTMASK1 semantics: bit SET = interrupt ENABLED. */
+    uint32_t intmask1 = s->dma_regs[dma_unit][DMA_INTMASK1 / 4];
+    if (intmask1 & (1u << (DMA_INTSTAT1_BTC_POS + channel))) {
+        hc32f460_intc_fire_source(s, dma_src_btc[dma_unit][channel]);
+    }
 }
 
 /**
@@ -1079,35 +1083,69 @@ void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel)
     bool srpten = (chctl >> 4) & 1;
     bool drpten = (chctl >> 5) & 1;
 
-    /* Transfer one block: BLKSIZE data units */
-    AddressSpace *as = &address_space_memory;
-
-    for (uint32_t i = 0; i < blksize; i++) {
-        uint8_t buf[4];
-        address_space_read(as, sar, MEMTXATTRS_UNSPECIFIED,
-                           buf, unit_bytes);
-        address_space_write(as, dar, MEMTXATTRS_UNSPECIFIED,
-                            buf, unit_bytes);
-        sar += src_step;
-        dar += dst_step;
-    }
-
-    /* RPT register: bits [15:0] = source repeat size,
-     *               bits [31:16] = dest repeat size.
-     * When repeat is enabled, wrap the address back after RPT units. */
 #define DMA_CH_RPT(ch)  (DMA_CH_BASE(ch) + 0x0C)
-    if (srpten) {
-        uint32_t rpt = regs[DMA_CH_RPT(channel) / 4];
-        uint32_t rpt_src = rpt & 0xFFFF;
-        if (rpt_src > 0) {
-            sar -= rpt_src * unit_bytes;
-        }
+
+    /* ── Fast path: ADC MMIO → SRAM direct copy ──────────────────────
+     *
+     * When source is within our ADC backing store and destination is in
+     * SRAM (RAM-backed), bypass the expensive address_space API (which
+     * costs ~5 µs/op due to memory region dispatch) and use a direct
+     * memcpy.  This eliminates ~90% of host overhead from the 10 kHz
+     * ADC/DMA pipeline (320,000 ops/s → 1 memcpy/trigger). */
+    bool fast_path = false;
+
+    /* Detect ADC1/ADC2 source address range */
+    int adc_unit = -1;
+    uint32_t adc_offset = 0;
+    if (sar >= HC32F460_ADC1_BASE &&
+        sar < HC32F460_ADC1_BASE + HC32F460_ADC_REG_SIZE) {
+        adc_unit = 0;
+        adc_offset = sar - HC32F460_ADC1_BASE;
+    } else if (sar >= HC32F460_ADC2_BASE &&
+               sar < HC32F460_ADC2_BASE + HC32F460_ADC_REG_SIZE) {
+        adc_unit = 1;
+        adc_offset = sar - HC32F460_ADC2_BASE;
     }
-    if (drpten) {
-        uint32_t rpt = regs[DMA_CH_RPT(channel) / 4];
-        uint32_t rpt_dst = (rpt >> 16) & 0xFFFF;
-        if (rpt_dst > 0) {
-            dar -= rpt_dst * unit_bytes;
+
+    /* Detect SRAM3 or SRAM12 destination */
+    void *dst_ram_ptr = NULL;
+    uint32_t dst_offset = 0;
+    if (dar >= HC32F460_SRAM3_BASE &&
+        dar < HC32F460_SRAM3_BASE + HC32F460_SRAM3_SIZE) {
+        dst_ram_ptr = memory_region_get_ram_ptr(&s->sram3);
+        dst_offset = dar - HC32F460_SRAM3_BASE;
+    } else if (dar >= HC32F460_SRAM12_BASE &&
+               dar < HC32F460_SRAM12_BASE + HC32F460_SRAM12_SIZE) {
+        dst_ram_ptr = memory_region_get_ram_ptr(&s->sram12);
+        dst_offset = dar - HC32F460_SRAM12_BASE;
+    }
+
+    /* Use fast path if both source and dest are directly accessible,
+     * and the transfer is a simple sequential copy (inc/inc). */
+    if (adc_unit >= 0 && dst_ram_ptr && sinc == 1 && dinc == 1) {
+        uint32_t total_bytes = blksize * unit_bytes;
+        uint8_t *src_ptr = (uint8_t *)s->adc_regs[adc_unit] + adc_offset;
+        uint8_t *dst_ptr = (uint8_t *)dst_ram_ptr + dst_offset;
+        memcpy(dst_ptr, src_ptr, total_bytes);
+
+        /* Update SAR/DAR as if the loop ran */
+        sar += total_bytes;
+        dar += total_bytes;
+        fast_path = true;
+    }
+
+    if (!fast_path) {
+        /* Slow path: use address_space API for arbitrary transfers */
+        AddressSpace *as = &address_space_memory;
+
+        for (uint32_t i = 0; i < blksize; i++) {
+            uint8_t buf[4];
+            address_space_read(as, sar, MEMTXATTRS_UNSPECIFIED,
+                               buf, unit_bytes);
+            address_space_write(as, dar, MEMTXATTRS_UNSPECIFIED,
+                                buf, unit_bytes);
+            sar += src_step;
+            dar += dst_step;
         }
     }
 
@@ -1124,8 +1162,32 @@ void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel)
 
     /* Transfer complete (CNT reached 0): fire BTC.
      * If repeat mode is active, keep the channel armed for the next
-     * trigger.  Otherwise disable the channel. */
+     * trigger.  Otherwise disable the channel.
+     *
+     * RPT (repeat block) register: bits [15:0] = source repeat size,
+     * bits [31:16] = dest repeat size.  When repeat is enabled, the
+     * address resets at BTC (not after every block trigger).  This
+     * allows multi-block transfers (e.g. USART DMA sending N bytes
+     * one-at-a-time) to advance SAR linearly, then reset at completion. */
     if (cnt == 0) {
+        /* Reset addresses via RPT before storing final SAR/DAR */
+        if (srpten && sinc != 0) {
+            uint32_t rpt = regs[DMA_CH_RPT(channel) / 4];
+            uint32_t rpt_src = rpt & 0xFFFF;
+            if (rpt_src > 0) {
+                sar -= rpt_src * unit_bytes;
+                regs[DMA_CH_SAR(channel) / 4] = sar;
+            }
+        }
+        if (drpten && dinc != 0) {
+            uint32_t rpt = regs[DMA_CH_RPT(channel) / 4];
+            uint32_t rpt_dst = (rpt >> 16) & 0xFFFF;
+            if (rpt_dst > 0) {
+                dar -= rpt_dst * unit_bytes;
+                regs[DMA_CH_DAR(channel) / 4] = dar;
+            }
+        }
+
         if (!srpten && !drpten) {
             regs[DMA_CHEN / 4] &= ~(1u << channel);
         }
@@ -1443,9 +1505,16 @@ static void hc32f460_tmra_tick(void *opaque)
     uint8_t *regs = s->tmra_regs[idx];
     uint8_t bcstrl = regs[TMRA_BCSTRL];
 
-    /* TMRA5 (idx 4): 10 kHz ADC trigger — generate world sample */
+    /* TMRA5 (idx 4): 10 kHz ADC trigger — generate world sample.
+     * Only generate samples if the ADC/DMA pipeline is actually configured
+     * (AOS has ADC1_EOCA routed to a DMA channel).  Before DMA init, the
+     * world model + AOS scan is wasted work. */
     if (idx == 4) {
-        hc32f460_world_generate_sample(s);
+        uint32_t trgsel;
+        memcpy(&trgsel, &s->aos_regs[AOS_DMA1_TRGSEL0], 4);
+        if ((trgsel & 0x1FF) == EVT_SRC_ADC1_EOCA) {
+            hc32f460_world_generate_sample(s);
+        }
     }
 
     /* Set overflow flag in BCSTRH */

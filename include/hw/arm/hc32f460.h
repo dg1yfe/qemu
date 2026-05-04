@@ -98,8 +98,8 @@
 #define HC32F460_CMU_SIZE       0x430           /* covers PLL + XTAL cfg */
 
 /* ── NVIC ────────────────────────────────────────────────────────── */
-/* HC32F460 has 144 IRQ lines via INTC → 32 NVIC external interrupts */
-#define HC32F460_NUM_IRQ        32
+/* HC32F460 has 144 IRQ lines via INTC → 128 NVIC external interrupts */
+#define HC32F460_NUM_IRQ        128
 
 /* ── Clock ───────────────────────────────────────────────────────── */
 /* Clock tree after PLL init (system_clock_init @ 0x117dc):
