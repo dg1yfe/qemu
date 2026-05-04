@@ -15,6 +15,7 @@
 #include "qom/object.h"
 #include "hw/core/clock.h"
 #include "qemu/timer.h"
+#include "chardev/char-fe.h"
 
 /* ── Memory map ──────────────────────────────────────────────────── */
 #define HC32F460_FLASH_BASE     0x00000000
@@ -101,7 +102,14 @@
 #define HC32F460_NUM_IRQ        32
 
 /* ── Clock ───────────────────────────────────────────────────────── */
-#define HC32F460_SYSCLK_FRQ     (20 * 1000 * 1000)  /* 20 MHz (boot) */
+#define HC32F460_SYSCLK_FRQ     (20 * 1000 * 1000)  /* 20 MHz (boot/cpuclk) */
+
+/* PCLK1 after PLL: SYSCLK=160 MHz, /4 = 40 MHz nominal.
+ * The internal HRC oscillator (16 MHz ±1%) is typically ~0.5% fast,
+ * giving PCLK1 ≈ 40.2 MHz.  This ensures TMRA5 (triangle mode,
+ * period=3998 clocks) produces >200 ADC samples per 50 Hz mains cycle,
+ * which the firmware's rms_compute_final threshold requires. */
+#define HC32F460_PCLK1_FRQ     (40200000)           /* 40.2 MHz (PCLK1) */
 
 /* ── QOM types ───────────────────────────────────────────────────── */
 #define TYPE_HC32F460_SOC "hc32f460-soc"
@@ -123,6 +131,36 @@ OBJECT_DECLARE_SIMPLE_TYPE(HC32F460State, HC32F460_SOC)
 
 /* Number of USART instances */
 #define HC32F460_NUM_USART  4
+
+/* ── World model (external physical environment) ───────────────── */
+
+/**
+ * Simulates the physical world outside the wallbox: mains voltage,
+ * charging current, PE conductor continuity, temperature.  Generates
+ * sinusoidal samples at 10 kHz and feeds them into the ADC DR registers
+ * which DMA then transfers to SRAM.
+ */
+typedef struct {
+    /* Phase accumulator (radians, wraps at 2π) */
+    double phase;
+    double phase_increment;     /* 2π × 50Hz / 10kHz per sample */
+
+    /* Mains voltage RMS per phase (V) — 0 = absent */
+    double v_rms_l1;
+    double v_rms_l2;
+    double v_rms_l3;
+
+    /* Charging current RMS (A) — flows when relay + state C */
+    double i_rms;
+
+    /* PE conductor continuity */
+    bool pe_intact;
+
+    /* Zero-crossing detection state */
+    uint16_t prev_v_l1_raw;
+    uint32_t zc_sample_count;
+    uint32_t zc_capture_value;  /* Timer6 capture value for deferred ZC */
+} WorldModelState;
 
 struct HC32F460State {
     /*< private >*/
@@ -176,6 +214,15 @@ struct HC32F460State {
     uint32_t usart_cr3[HC32F460_NUM_USART];
     uint32_t usart_pr[HC32F460_NUM_USART];
 
+    /* USART4 chardev frontend (DWIN display serial via -serial) */
+    CharFrontend usart4_chr;
+
+    /* USART4 direct PTY master fd (fallback when no chardev configured) */
+    int usart4_pty_fd;
+
+    /* USART4 TX completion timer — models byte-on-wire time */
+    QEMUTimer *usart4_tx_timer;
+
     /* I2C register backing store (3 units × 0x40 bytes) */
     uint8_t i2c_regs[HC32F460_NUM_I2C][HC32F460_I2C_SIZE];
 
@@ -199,6 +246,13 @@ struct HC32F460State {
 
     /* NVIC IRQ input lines (cached for peripheral→NVIC signaling) */
     qemu_irq nvic_irq[HC32F460_NUM_IRQ];
+
+    /* Zero-crossing timer — fires asynchronously between ADC samples
+     * to model the real Timer6 hardware capture behavior */
+    QEMUTimer *zc_timer;
+
+    /* World model (external physical environment) */
+    WorldModelState world;
 };
 
 /* ── Forward declarations for attached devices ─────────────────── */

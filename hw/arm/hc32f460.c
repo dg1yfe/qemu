@@ -21,6 +21,8 @@
 #include "system/address-spaces.h"
 #include "system/system.h"
 
+#include <math.h>
+
 /* ── EFM (Embedded Flash Memory controller) ─────────────────────
  *
  * The firmware checks EFM status before and after flash operations.
@@ -64,9 +66,48 @@ static const MemoryRegionOps hc32f460_efm_ops = {
  *   0x68  COMTRG1-2
  *   0x100+ PEVNT port event registers
  *
- * For emulation: read/write store lets firmware configure routing.
- * The actual event dispatch is handled by timer/ADC callbacks directly.
+ * Each trigger select register holds a 9-bit event source ID in
+ * bits [8:0].  When a peripheral fires an event, hc32f460_aos_notify()
+ * scans the TRGSEL registers to find matching targets and triggers them.
  */
+
+/* AOS trigger select register offsets (each is a 32-bit register) */
+#define AOS_DMA1_TRGSEL0   0x14
+#define AOS_DMA2_TRGSEL0   0x24
+#define AOS_ADC1_TRGSEL0   0x58
+#define AOS_ADC2_TRGSEL0   0x60
+
+/* Forward declarations for AOS dispatch targets */
+void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel);
+
+/*
+ * hc32f460_aos_notify — fire an internal event through the AOS router.
+ *
+ * Scans DMA trigger select registers for matching event source IDs
+ * and triggers the corresponding DMA channel.  This is how real
+ * hardware chains peripherals: USART TX-empty → AOS → DMA, or
+ * timer overflow → AOS → ADC start.
+ */
+static void hc32f460_aos_notify(HC32F460State *s, uint16_t event_src)
+{
+    uint32_t trgsel;
+
+    /* Check DMA1 channels 0-3 */
+    for (int ch = 0; ch < 4; ch++) {
+        memcpy(&trgsel, &s->aos_regs[AOS_DMA1_TRGSEL0 + ch * 4], 4);
+        if ((trgsel & 0x1FF) == event_src) {
+            hc32f460_dma_trigger_channel(s, 0, ch);
+        }
+    }
+
+    /* Check DMA2 channels 0-3 */
+    for (int ch = 0; ch < 4; ch++) {
+        memcpy(&trgsel, &s->aos_regs[AOS_DMA2_TRGSEL0 + ch * 4], 4);
+        if ((trgsel & 0x1FF) == event_src) {
+            hc32f460_dma_trigger_channel(s, 1, ch);
+        }
+    }
+}
 
 static uint64_t hc32f460_aos_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -415,8 +456,8 @@ static const MemoryRegionOps hc32f460_pwc_ctrl_ops = {
  *   +0x14 CR3  (Control 3 — 32-bit)
  *   +0x18 PR   (Prescaler — 32-bit)
  *
- * SR always returns TXE | TC (transmit buffer empty + complete).
- * Writes to TDR are logged as hex output per USART instance.
+ * SR returns TXE | TC.  When USART4 is transmitting a byte (timer
+ * running), TC is cleared until the byte-on-wire time elapses.
  */
 
 typedef struct {
@@ -426,6 +467,41 @@ typedef struct {
 
 static USARTOpaque usart_opaque[HC32F460_NUM_USART];
 
+/* HC32F460 event source IDs (from en_event_src_t in DDL) */
+#define EVT_SRC_USART1_TI   280
+#define EVT_SRC_USART2_TI   285
+#define EVT_SRC_USART3_TI   290
+#define EVT_SRC_USART4_TI   295
+#define EVT_SRC_TMRA_1_OVF  256
+#define EVT_SRC_TMRA_2_OVF  259
+#define EVT_SRC_TMRA_3_OVF  262
+#define EVT_SRC_TMRA_4_OVF  265
+#define EVT_SRC_TMRA_5_OVF  268
+#define EVT_SRC_TMRA_6_OVF  272
+#define EVT_SRC_ADC1_EOCA   448
+#define EVT_SRC_ADC2_EOCA   452
+
+/*
+ * USART4 TX timer callback — fires after one byte has been transmitted
+ * on the wire.  Signals USART4_TI (TX buffer empty) through AOS, which
+ * routes it to whatever DMA channel the firmware configured.
+ */
+static void hc32f460_usart4_tx_complete(void *opaque)
+{
+    HC32F460State *s = opaque;
+    hc32f460_aos_notify(s, EVT_SRC_USART4_TI);
+}
+
+/*
+ * Byte-on-wire time in nanoseconds for USART4 (DWIN display).
+ *
+ * HC32F460 BRR has DIV_INTEGER[15:8] and DIV_FRACTION[6:0].
+ * The baud rate depends on PCLK1 which is PLL-derived — we don't
+ * model the CMU/PLL, so we can't compute the exact baud rate.
+ * Use 115200 baud (standard DWIN T5L rate): 10 bits / 115200 = 86.8 µs.
+ */
+#define USART4_BYTE_NS  86806  /* 115200 baud, 10 bits (8N1) */
+
 static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
 {
     USARTOpaque *u = opaque;
@@ -434,6 +510,10 @@ static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
 
     switch (offset) {
     case USART_SR:
+        /* USART4: TC is cleared while TX timer is running */
+        if (idx == 3 && timer_pending(s->usart4_tx_timer)) {
+            return USART_SR_TXE;  /* buffer empty but TX not complete */
+        }
         return USART_SR_TXE | USART_SR_TC;
     case USART_TDR:
         return 0;
@@ -486,14 +566,29 @@ static void hc32f460_usart_write(void *opaque, hwaddr offset,
     case USART_SR:
         /* Status register is read-only; writes ignored */
         break;
-    case USART_TDR:
-        /* Log transmitted byte */
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "USART%d TX: 0x%02X '%c'\n",
-                      idx + 1, (uint8_t)value,
-                      ((uint8_t)value >= 0x20 && (uint8_t)value < 0x7F)
-                          ? (char)value : '.');
+    case USART_TDR: {
+        uint8_t byte = (uint8_t)value;
+        /* USART4 (idx 3): output to display emulator via chardev,
+         * then schedule TX-complete after byte-on-wire time. */
+        if (idx == 3) {
+            if (qemu_chr_fe_backend_connected(&s->usart4_chr)) {
+                qemu_chr_fe_write_all(&s->usart4_chr, &byte, 1);
+            } else if (s->usart4_pty_fd >= 0) {
+                write(s->usart4_pty_fd, &byte, 1);
+            }
+            /* Schedule TX-complete after one byte transmission time.
+             * The callback triggers DMA2 ch3 (USART4 TC → AOS → DMA),
+             * which writes the next byte to TDR, restarting the cycle. */
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            timer_mod(s->usart4_tx_timer, now + USART4_BYTE_NS);
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "USART%d TX: 0x%02X '%c'\n",
+                          idx + 1, byte,
+                          (byte >= 0x20 && byte < 0x7F) ? (char)byte : '.');
+        }
         break;
+    }
     case USART_BRR:
         s->usart_brr[idx] = (uint32_t)value;
         break;
@@ -773,6 +868,7 @@ static const MemoryRegionOps hc32f460_tmr6_ops = {
 #define DMA_INTCLR0   0x14
 #define DMA_INTCLR1   0x18
 #define DMA_CHEN      0x1C
+#define DMA_SWREQ     0x30
 
 /* INTSTAT1 / INTCLR1 bits */
 #define DMA_INTSTAT1_BTC_POS  16
@@ -786,8 +882,8 @@ static const MemoryRegionOps hc32f460_tmr6_ops = {
 
 /* INTC source IDs for DMA BTC (Block Transfer Complete) */
 static const int dma_src_btc[HC32F460_NUM_DMA][HC32F460_DMA_NUM_CH] = {
-    { 40, 41, 42, 43 },    /* DMA1 channels 0-3 */
-    { 48, 49, 50, 51 },    /* DMA2 channels 0-3 */
+    { 40, 41, 42, 43 },    /* DMA1 BTC0-3 */
+    { 44, 45, 46, 47 },    /* DMA2 BTC0-3 */
 };
 
 typedef struct {
@@ -832,6 +928,14 @@ static void hc32f460_dma_write(void *opaque, hwaddr offset,
     case DMA_INTCLR1:
         /* Clear TC/BTC flags */
         s->dma_regs[idx][DMA_INTSTAT1 / 4] &= ~(uint32_t)value;
+        break;
+    case DMA_SWREQ:
+        /* Software request: trigger channels whose bits are set */
+        for (int ch = 0; ch < HC32F460_DMA_NUM_CH; ch++) {
+            if (value & (1u << ch)) {
+                hc32f460_dma_trigger_channel(s, idx, ch);
+            }
+        }
         break;
     default:
         s->dma_regs[idx][offset / 4] = (uint32_t)value;
@@ -878,6 +982,12 @@ void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel)
  * CHCTL.SINC:  00=fixed, 01=increment, 10=decrement
  * CHCTL.DINC:  00=fixed, 01=increment, 10=decrement
  * DTCTL.BLKSIZE[9:0]: number of data units per block
+ * DTCTL.CNT[25:16]:   number of blocks per complete transfer
+ *
+ * Each trigger event transfers one block (BLKSIZE data units).  After
+ * each block, SAR is updated in the register backing store and CNT is
+ * decremented.  When CNT reaches 0, BTC is signaled.  This models real
+ * hardware where e.g. USART TX-complete chains one byte at a time.
  */
 void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel)
 {
@@ -902,6 +1012,7 @@ void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel)
     uint32_t chctl = regs[DMA_CH_CHCTL(channel) / 4];
 
     uint32_t blksize = dtctl & 0x3FF;  /* BLKSIZE[9:0] */
+    uint32_t cnt = (dtctl >> 16) & 0x3FF;  /* CNT[9:0] */
     if (blksize == 0) {
         blksize = 1;
     }
@@ -925,12 +1036,12 @@ void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel)
     if (dinc == 1) dst_step = (int32_t)unit_bytes;
     else if (dinc == 2) dst_step = -(int32_t)unit_bytes;
 
-    /* Perform the block copy through the system address space */
-    MemoryRegion *sys_mem = get_system_memory();
-    AddressSpace *as = NULL;
+    /* Repeat mode: CHCTL bits SRPTEN (bit 4) and DRPTEN (bit 5) */
+    bool srpten = (chctl >> 4) & 1;
+    bool drpten = (chctl >> 5) & 1;
 
-    /* Use the CPU's address space for proper memory region routing */
-    as = &address_space_memory;
+    /* Transfer one block: BLKSIZE data units */
+    AddressSpace *as = &address_space_memory;
 
     for (uint32_t i = 0; i < blksize; i++) {
         uint8_t buf[4];
@@ -942,10 +1053,45 @@ void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel)
         dar += dst_step;
     }
 
-    (void)sys_mem;  /* suppress unused warning */
+    /* RPT register: bits [15:0] = source repeat size,
+     *               bits [31:16] = dest repeat size.
+     * When repeat is enabled, wrap the address back after RPT units. */
+#define DMA_CH_RPT(ch)  (DMA_CH_BASE(ch) + 0x0C)
+    if (srpten) {
+        uint32_t rpt = regs[DMA_CH_RPT(channel) / 4];
+        uint32_t rpt_src = rpt & 0xFFFF;
+        if (rpt_src > 0) {
+            sar -= rpt_src * unit_bytes;
+        }
+    }
+    if (drpten) {
+        uint32_t rpt = regs[DMA_CH_RPT(channel) / 4];
+        uint32_t rpt_dst = (rpt >> 16) & 0xFFFF;
+        if (rpt_dst > 0) {
+            dar -= rpt_dst * unit_bytes;
+        }
+    }
 
-    /* Signal Block Transfer Complete */
-    hc32f460_dma_fire_btc(s, dma_unit, channel);
+    /* Update SAR and DAR in register backing store */
+    regs[DMA_CH_SAR(channel) / 4] = sar;
+    regs[DMA_CH_DAR(channel) / 4] = dar;
+
+    /* Decrement CNT */
+    if (cnt > 0) {
+        cnt--;
+        dtctl = (dtctl & ~(0x3FFu << 16)) | ((cnt & 0x3FF) << 16);
+        regs[DMA_CH_DTCTL(channel) / 4] = dtctl;
+    }
+
+    /* Transfer complete (CNT reached 0): fire BTC.
+     * If repeat mode is active, keep the channel armed for the next
+     * trigger.  Otherwise disable the channel. */
+    if (cnt == 0) {
+        if (!srpten && !drpten) {
+            regs[DMA_CHEN / 4] &= ~(1u << channel);
+        }
+        hc32f460_dma_fire_btc(s, dma_unit, channel);
+    }
 }
 
 /* ── ADC (2 units) ──────────────────────────────────────────────────
@@ -968,7 +1114,7 @@ void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel)
  *   0x0C  CHSELRA0  Channel select register A0
  *   0x10  CHSELRA1  Channel select register A1
  *   ...
- *   0x40  DR0..DR15  Data registers (16-bit each, 2-byte stride)
+ *   0x50  DR0..DR15  Data registers (16-bit each, 2-byte stride)
  */
 
 typedef struct {
@@ -1012,6 +1158,179 @@ static const MemoryRegionOps hc32f460_adc_ops = {
     .impl.min_access_size = 1,
     .impl.max_access_size = 4,
 };
+
+/* ── World model (external physical environment) ───────────────────
+ *
+ * Generates sinusoidal mains voltage/current samples at 10 kHz (driven
+ * by TMRA5 timer ticks).  Writes raw 12-bit ADC values to the ADC DR
+ * registers; the DMA controller then transfers them to SRAM.
+ *
+ * Initial state: single-phase 230V mains, PE intact, no vehicle, no
+ * current (idle scenario).
+ */
+
+/* ADC transfer function constants */
+#define WORLD_VOLTAGE_SCALE     0.25989163      /* V per ADC count from midpoint */
+#define WORLD_CURRENT_SCALE     0.031910617     /* A per ADC count from midpoint */
+#define WORLD_DC_SCALE          0.00080566405   /* V per ADC count (DC channels) */
+#define WORLD_ADC_MIDPOINT      2048
+#define WORLD_SQRT2             1.4142135623730951
+
+/* 3-phase offsets (radians) */
+#define WORLD_PHASE_L1          0.0
+#define WORLD_PHASE_L2          (-2.0 * M_PI / 3.0)
+#define WORLD_PHASE_L3          (-4.0 * M_PI / 3.0)
+
+/* PE loop readback: 2.5V when intact → raw ≈ 3101 */
+#define WORLD_PE_VOLTAGE_INTACT 2.5
+#define WORLD_PE_RAW_INTACT     ((int)(WORLD_PE_VOLTAGE_INTACT / WORLD_DC_SCALE))
+
+/* ADC DR register offset from ADC base (DR0 at 0x50, 16-bit stride) */
+#define ADC_DR_OFFSET           0x50
+
+/* Timer6 Unit 2 capture clock: PCLK0 / 256 = 156250 Hz (firmware constant).
+ * The firmware uses hardcoded 15,625,000 (centihz) = 156,250 Hz as Timer6
+ * capture clock in its zero-crossing frequency calculation. */
+#define TMR6_ZC_CAPTURE_CLK     156250
+/* Timer6 GCMAR register offset */
+#define TMR6_GCMAR              0x10
+
+/* Effective ADC sample rate: PCLK1 / (2 × PERAR) for triangle mode.
+ * TMRA5: 40.2 MHz / 3998 ≈ 10,055 Hz */
+#define WORLD_ADC_RATE_HZ       (HC32F460_PCLK1_FRQ / 3998)
+
+/* Zero-crossing timer delay: 250 µs after detection.
+ * Models the asynchronous nature of the analog comparator + Timer6
+ * hardware capture relative to the ADC sampling clock. */
+#define ZC_TIMER_DELAY_NS       250000
+
+static void hc32f460_zc_timer_cb(void *opaque)
+{
+    HC32F460State *s = opaque;
+
+    s->tmr6_regs[1][TMR6_GCMAR / 4] = s->world.zc_capture_value;
+    s->tmr6_regs[1][TMR6_STFLR / 4] |= TMR6_STFLR_CMAF;
+    if (s->tmr6_regs[1][TMR6_ICONR / 4] & TMR6_ICONR_INTENA) {
+        hc32f460_intc_fire_source(s, tmr6_src_gcma[1]);
+    }
+}
+
+static void hc32f460_world_init(WorldModelState *w)
+{
+    /* Phase increment per ADC sample for 50 Hz mains.
+     * ADC rate = PCLK1 / 3998 ≈ 10,055 Hz (TMRA5 triangle mode). */
+    w->phase = 0.0;
+    w->phase_increment = 2.0 * M_PI * 50.0 / (double)WORLD_ADC_RATE_HZ;
+
+    /* Single-phase 230V idle scenario */
+    w->v_rms_l1 = 230.0;
+    w->v_rms_l2 = 0.0;
+    w->v_rms_l3 = 0.0;
+    w->i_rms = 0.0;
+    w->pe_intact = true;
+
+    /* Zero-crossing state */
+    w->prev_v_l1_raw = WORLD_ADC_MIDPOINT;
+    w->zc_sample_count = 0;
+    w->zc_capture_value = 0;
+}
+
+static inline int world_voltage_raw(double v_rms, double phase, double phase_offset)
+{
+    if (v_rms == 0.0) {
+        return WORLD_ADC_MIDPOINT;
+    }
+    double v_peak = v_rms * WORLD_SQRT2;
+    double v_inst = v_peak * sin(phase + phase_offset);
+    return (int)(WORLD_ADC_MIDPOINT + v_inst / WORLD_VOLTAGE_SCALE);
+}
+
+static inline int world_current_raw(double i_rms, double phase, double phase_offset)
+{
+    if (i_rms == 0.0) {
+        return WORLD_ADC_MIDPOINT;
+    }
+    double i_peak = i_rms * WORLD_SQRT2;
+    double i_inst = i_peak * sin(phase + phase_offset);
+    return (int)(WORLD_ADC_MIDPOINT + i_inst / WORLD_CURRENT_SCALE);
+}
+
+/**
+ * hc32f460_world_generate_sample - Generate one ADC sample and write to
+ * ADC DR registers, then trigger DMA transfers.
+ *
+ * Called from the TMRA5 (index 4) tick callback at 10 kHz.
+ *
+ * ADC1 DR mapping (offset 0x50, 16 DRs):
+ *   DR2  = PE loop ch1       DR3  = PE loop ch2
+ *   DR4  = Current L2        DR5  = Current L1
+ *   DR6  = Temperature       DR7  = DC channel 0
+ *   DR8  = Voltage L2        DR9  = Voltage L1
+ *   DR14 = Current L3        DR15 = Voltage L3
+ *
+ * ADC2 DR6 (offset 0x5C): auxiliary DC measurement (0 in idle)
+ */
+static void hc32f460_world_generate_sample(HC32F460State *s)
+{
+    WorldModelState *w = &s->world;
+    uint8_t *adc1 = (uint8_t *)s->adc_regs[0];
+    uint8_t *adc2 = (uint8_t *)s->adc_regs[1];
+
+    /* Generate raw ADC values */
+    uint16_t v_l1 = (uint16_t)world_voltage_raw(w->v_rms_l1, w->phase, WORLD_PHASE_L1);
+    uint16_t v_l2 = (uint16_t)world_voltage_raw(w->v_rms_l2, w->phase, WORLD_PHASE_L2);
+    uint16_t v_l3 = (uint16_t)world_voltage_raw(w->v_rms_l3, w->phase, WORLD_PHASE_L3);
+
+    /* Current: only flows when relay energized + charging — for idle, always 0 */
+    uint16_t i_l1 = (uint16_t)world_current_raw(w->i_rms, w->phase, WORLD_PHASE_L1);
+    uint16_t i_l2 = (uint16_t)world_current_raw(w->i_rms, w->phase, WORLD_PHASE_L2);
+    uint16_t i_l3 = (uint16_t)world_current_raw(w->i_rms, w->phase, WORLD_PHASE_L3);
+
+    uint16_t pe_raw = w->pe_intact ? WORLD_PE_RAW_INTACT : 0;
+    uint16_t temp = WORLD_ADC_MIDPOINT;
+    uint16_t dc0 = 0;
+
+    /* Write to ADC1 DR registers (16-bit, little-endian at offset 0x50) */
+    memcpy(&adc1[ADC_DR_OFFSET + 2 * 2], &pe_raw, 2);   /* DR2: PE ch1 */
+    memcpy(&adc1[ADC_DR_OFFSET + 3 * 2], &pe_raw, 2);   /* DR3: PE ch2 */
+    memcpy(&adc1[ADC_DR_OFFSET + 4 * 2], &i_l2, 2);     /* DR4: I_L2 */
+    memcpy(&adc1[ADC_DR_OFFSET + 5 * 2], &i_l1, 2);     /* DR5: I_L1 */
+    memcpy(&adc1[ADC_DR_OFFSET + 6 * 2], &temp, 2);     /* DR6: Temperature */
+    memcpy(&adc1[ADC_DR_OFFSET + 7 * 2], &dc0, 2);      /* DR7: DC0 */
+    memcpy(&adc1[ADC_DR_OFFSET + 8 * 2], &v_l2, 2);     /* DR8: V_L2 */
+    memcpy(&adc1[ADC_DR_OFFSET + 9 * 2], &v_l1, 2);     /* DR9: V_L1 */
+    memcpy(&adc1[ADC_DR_OFFSET + 14 * 2], &i_l3, 2);    /* DR14: I_L3 */
+    memcpy(&adc1[ADC_DR_OFFSET + 15 * 2], &v_l3, 2);    /* DR15: V_L3 */
+
+    /* ADC2 DR6: auxiliary measurement (unused in idle scenario) */
+    memcpy(&adc2[ADC_DR_OFFSET + 6 * 2], &dc0, 2);
+
+    /* ADC scan complete — notify through AOS so the firmware's configured
+     * DMA channel mapping determines which transfers happen. */
+    hc32f460_aos_notify(s, EVT_SRC_ADC1_EOCA);
+    hc32f460_aos_notify(s, EVT_SRC_ADC2_EOCA);
+
+    /* Zero-crossing detection on L1 voltage (negative → positive).
+     * On real hardware, Timer6 captures on the analog comparator output
+     * which is asynchronous to ADC sampling.  We model this by scheduling
+     * the capture interrupt from a separate QEMUTimer, decoupled from the
+     * TMRA5 callback. */
+    w->zc_sample_count++;
+    if (w->prev_v_l1_raw < WORLD_ADC_MIDPOINT && v_l1 >= WORLD_ADC_MIDPOINT) {
+        w->zc_capture_value = (uint32_t)(w->zc_sample_count * TMR6_ZC_CAPTURE_CLK
+                                         / WORLD_ADC_RATE_HZ);
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        timer_mod(s->zc_timer, now + ZC_TIMER_DELAY_NS);
+        w->zc_sample_count = 0;
+    }
+    w->prev_v_l1_raw = v_l1;
+
+    /* Advance phase accumulator */
+    w->phase += w->phase_increment;
+    if (w->phase >= 2.0 * M_PI) {
+        w->phase -= 2.0 * M_PI;
+    }
+}
 
 /* ── TimerA (6 units) ──────────────────────────────────────────────
  *
@@ -1085,6 +1404,11 @@ static void hc32f460_tmra_tick(void *opaque)
     uint8_t *regs = s->tmra_regs[idx];
     uint8_t bcstrl = regs[TMRA_BCSTRL];
 
+    /* TMRA5 (idx 4): 10 kHz ADC trigger — generate world sample */
+    if (idx == 4) {
+        hc32f460_world_generate_sample(s);
+    }
+
     /* Set overflow flag in BCSTRH */
     regs[TMRA_BCSTRH] |= TMRA_BCSTRH_OVFF;
 
@@ -1105,12 +1429,18 @@ static void hc32f460_tmra_tick(void *opaque)
     uint16_t perar;
     memcpy(&perar, &regs[TMRA_PERAR], sizeof(perar));
 
-    int64_t clk_hz = clock_get_hz(s->sysclk);
-    if (clk_hz == 0) {
-        clk_hz = HC32F460_SYSCLK_FRQ;
+    /* Triangle mode (MODE=1): period = 2×PERAR PCLK1 cycles.
+     * Sawtooth mode (MODE=0): period = (PERAR+1) PCLK1 cycles.
+     * Use PCLK1 frequency (post-PLL) for correct timer rate. */
+    int64_t period_ticks;
+    if (bcstrl & TMRA_BCSTRL_MODE) {
+        period_ticks = (int64_t)perar * 2;
+    } else {
+        period_ticks = (int64_t)(perar + 1);
     }
 
-    int64_t period_ns = ((int64_t)(perar + 1) * ckdiv * 1000000000LL) / clk_hz;
+    int64_t period_ns = (period_ticks * ckdiv * 1000000000LL)
+                        / HC32F460_PCLK1_FRQ;
     if (period_ns < 1000) {
         period_ns = 1000;  /* floor at 1 µs */
     }
@@ -1124,14 +1454,6 @@ static void hc32f460_tmra_update_timer(HC32F460State *s, int idx)
     uint8_t *regs = s->tmra_regs[idx];
     uint8_t bcstrl = regs[TMRA_BCSTRL];
 
-    /* TODO: Timer disabled pending ADC/DMA model integration.
-     * The 10 kHz TMRA5 timer currently has no useful work to do (no ADC
-     * to trigger), and may cause init-sequence timing issues.  Re-enable
-     * when the ADC/DMA pipeline is implemented.
-     */
-    (void)bcstrl;
-    return;
-
     if (bcstrl & TMRA_BCSTRL_START) {
         uint32_t ckdiv_field = (bcstrl & TMRA_BCSTRL_CKDIV_MSK)
                                >> TMRA_BCSTRL_CKDIV_POS;
@@ -1140,13 +1462,15 @@ static void hc32f460_tmra_update_timer(HC32F460State *s, int idx)
         uint16_t perar;
         memcpy(&perar, &regs[TMRA_PERAR], sizeof(perar));
 
-        int64_t clk_hz = clock_get_hz(s->sysclk);
-        if (clk_hz == 0) {
-            clk_hz = HC32F460_SYSCLK_FRQ;
+        int64_t period_ticks;
+        if (bcstrl & TMRA_BCSTRL_MODE) {
+            period_ticks = (int64_t)perar * 2;
+        } else {
+            period_ticks = (int64_t)(perar + 1);
         }
 
-        int64_t period_ns = ((int64_t)(perar + 1) * ckdiv * 1000000000LL)
-                            / clk_hz;
+        int64_t period_ns = (period_ticks * ckdiv * 1000000000LL)
+                            / HC32F460_PCLK1_FRQ;
         if (period_ns < 1000) {
             period_ns = 1000;
         }
@@ -1588,6 +1912,9 @@ static void hc32f460_soc_init(Object *obj)
 
     /* CMU backing store: all 0xFF so status bits read as "ready" */
     memset(s->cmu_regs, 0xFF, sizeof(s->cmu_regs));
+
+    /* World model: idle scenario (1-phase 230V, PE intact, no vehicle) */
+    hc32f460_world_init(&s->world);
 }
 
 static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
@@ -1683,6 +2010,22 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
                               HC32F460_USART_SIZE);
         memory_region_add_subregion(sys_mem, usart_bases[i], &s->usart[i]);
     }
+
+    /* Connect USART4 to first serial chardev (DWIN display PTY) */
+    {
+        Chardev *chr = serial_hd(0);
+        if (chr) {
+            qemu_chr_fe_init(&s->usart4_chr, chr, &error_abort);
+        }
+    }
+
+    /* USART4 TX-complete timer (models byte-on-wire time) */
+    s->usart4_tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                      hc32f460_usart4_tx_complete, s);
+
+    /* Zero-crossing timer (async to ADC sampling, models Timer6 capture) */
+    s->zc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                               hc32f460_zc_timer_cb, s);
 
     /* ── Cache NVIC IRQ lines for peripheral→NVIC signaling ──── */
     for (int i = 0; i < HC32F460_NUM_IRQ; i++) {
