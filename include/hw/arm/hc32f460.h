@@ -102,7 +102,17 @@
 #define HC32F460_NUM_IRQ        32
 
 /* ── Clock ───────────────────────────────────────────────────────── */
-#define HC32F460_SYSCLK_FRQ     (20 * 1000 * 1000)  /* 20 MHz (boot/cpuclk) */
+/* Pre-PLL boot frequency (HRC/4 = 4 MHz, but QEMU armv7m needs a clock
+ * for SysTick before firmware configures PLL — we use 20 MHz to keep
+ * FreeRTOS tick timing in a reasonable range).
+ *
+ * After PLL init (system_clock_init @ 0x117dc):
+ *   HRC 16 MHz → MPLL (M=2, N=40, P=2) → SYSCLK = 160 MHz
+ *   HCLK  = SYSCLK/1 = 160 MHz (CPU core, instruction fetch/execute)
+ *   PCLK0 = SYSCLK/1 = 160 MHz (Timer6, PWM)
+ *   PCLK1 = SYSCLK/4 =  40 MHz (TimerA, USART, SPI, I2C)
+ */
+#define HC32F460_SYSCLK_FRQ     (20 * 1000 * 1000)  /* 20 MHz (armv7m boot) */
 
 /* PCLK1 after PLL: SYSCLK=160 MHz, /4 = 40 MHz nominal.
  * The internal HRC oscillator (16 MHz ±1%) is typically ~0.5% fast,
