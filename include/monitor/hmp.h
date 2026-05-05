@@ -194,4 +194,7 @@ void hmp_gva2gpa(Monitor *mon, const QDict *qdict);
 void hmp_gpa2hva(Monitor *mon, const QDict *qdict);
 void hmp_gpa2hpa(Monitor *mon, const QDict *qdict);
 
+/* HC32F460 world model control */
+void hmp_world(Monitor *mon, const QDict *qdict);
+
 #endif

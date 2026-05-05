@@ -1815,6 +1815,43 @@ SRST
 ERST
 
     {
+        .name       = "world",
+        .args_type  = "cmd:S?",
+        .params     = "voltage|current|pe|connect|disconnect|charge|stop|fault|show",
+        .help       = "control world model (mains, vehicle, PE)",
+        .cmd        = hmp_world,
+    },
+
+SRST
+``world voltage`` *l1* [*l2*] [*l3*]
+  Set mains voltage RMS per phase (Volts). Omitted phases set to 0.
+
+``world current`` *amps*
+  Set charging current RMS (Amps).
+
+``world pe on|off``
+  Set PE conductor continuity.
+
+``world connect``
+  Simulate vehicle plug-in (CP→9V, IEC 61851 State B).
+
+``world disconnect``
+  Simulate vehicle unplug (CP→12V, IEC 61851 State A).
+
+``world charge`` [*amps*]
+  Vehicle requests charging (CP→6V, State C). Default 16A if amps omitted.
+
+``world stop``
+  Stop charging, vehicle remains connected (CP→9V, State B).
+
+``world fault``
+  CP fault condition (CP→0V).
+
+``world show``
+  Show current world model state.
+ERST
+
+    {
         .name       = "info",
         .args_type  = "item:s?",
         .params     = "[subcommand]",

@@ -20,8 +20,14 @@
 #include "hw/core/qdev-clock.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
+#include "monitor/monitor.h"
+#include "monitor/hmp.h"
+#include "qobject/qdict.h"
 
 #include <math.h>
+
+/* Global SoC instance pointer for HMP world commands */
+static HC32F460State *g_hc32f460_soc;
 
 /* ── EFM (Embedded Flash Memory controller) ─────────────────────
  *
@@ -1329,11 +1335,120 @@ static void hc32f460_world_init(WorldModelState *w)
     w->v_rms_l3 = 0.0;
     w->i_rms = 0.0;
     w->pe_intact = true;
+    w->cp_voltage = 12.0;  /* State A: no vehicle connected */
 
     /* Zero-crossing state */
     w->prev_v_l1_raw = WORLD_ADC_MIDPOINT;
     w->zc_sample_count = 0;
     w->zc_capture_value = 0;
+}
+
+/**
+ * hmp_world — HMP command to control the world model at runtime.
+ *
+ * Usage from QEMU monitor:
+ *   world voltage <l1> [<l2>] [<l3>]   — set mains voltage (V RMS)
+ *   world current <amps>                — set charging current (A RMS)
+ *   world pe on|off                     — set PE conductor state
+ *   world connect                       — vehicle connects (CP→9V, State B)
+ *   world disconnect                    — vehicle disconnects (CP→12V, State A)
+ *   world charge [<amps>]               — vehicle requests charge (CP→6V, State C)
+ *   world stop                          — stop charging (CP→9V, stay connected)
+ *   world fault                         — CP fault condition (CP→0V)
+ *   world show                          — display current world state
+ */
+void hmp_world(Monitor *mon, const QDict *qdict)
+{
+    HC32F460State *s = g_hc32f460_soc;
+    if (!s) {
+        monitor_printf(mon, "Error: HC32F460 SoC not initialized\n");
+        return;
+    }
+
+    const char *cmd = qdict_get_try_str(qdict, "cmd");
+    if (!cmd || *cmd == '\0') {
+        monitor_printf(mon, "Usage: world voltage|current|pe|"
+                       "connect|disconnect|charge|stop|fault|show\n");
+        return;
+    }
+
+    WorldModelState *w = &s->world;
+
+    if (strncmp(cmd, "voltage", 7) == 0) {
+        const char *args = cmd + 7;
+        double l1 = 0, l2 = 0, l3 = 0;
+        int n = sscanf(args, "%lf %lf %lf", &l1, &l2, &l3);
+        if (n < 1) {
+            monitor_printf(mon, "Usage: world voltage <l1> [<l2>] [<l3>]\n");
+            return;
+        }
+        w->v_rms_l1 = l1;
+        w->v_rms_l2 = l2;
+        w->v_rms_l3 = l3;
+        monitor_printf(mon, "Voltage: L1=%.1f V  L2=%.1f V  L3=%.1f V\n",
+                       w->v_rms_l1, w->v_rms_l2, w->v_rms_l3);
+    } else if (strncmp(cmd, "current", 7) == 0) {
+        const char *args = cmd + 7;
+        double amps = 0;
+        if (sscanf(args, "%lf", &amps) != 1) {
+            monitor_printf(mon, "Usage: world current <amps>\n");
+            return;
+        }
+        w->i_rms = amps;
+        monitor_printf(mon, "Current: %.1f A\n", w->i_rms);
+    } else if (strncmp(cmd, "pe", 2) == 0) {
+        const char *args = cmd + 2;
+        while (*args == ' ') args++;
+        if (strncmp(args, "on", 2) == 0) {
+            w->pe_intact = true;
+        } else if (strncmp(args, "off", 3) == 0) {
+            w->pe_intact = false;
+        } else {
+            monitor_printf(mon, "Usage: world pe on|off\n");
+            return;
+        }
+        monitor_printf(mon, "PE: %s\n", w->pe_intact ? "intact" : "broken");
+    } else if (strncmp(cmd, "connect", 7) == 0) {
+        w->cp_voltage = 9.0;
+        w->i_rms = 0.0;
+        monitor_printf(mon, "Vehicle connected (CP=9V, State B)\n");
+    } else if (strncmp(cmd, "disconnect", 10) == 0) {
+        w->cp_voltage = 12.0;
+        w->i_rms = 0.0;
+        monitor_printf(mon, "Vehicle disconnected (CP=12V, State A)\n");
+    } else if (strncmp(cmd, "charge", 6) == 0) {
+        const char *args = cmd + 6;
+        double amps = 16.0;  /* default charging current */
+        sscanf(args, "%lf", &amps);
+        w->cp_voltage = 6.0;
+        w->i_rms = amps;
+        monitor_printf(mon, "Charging (CP=6V, State C, %.1f A)\n", w->i_rms);
+    } else if (strncmp(cmd, "stop", 4) == 0) {
+        w->cp_voltage = 9.0;
+        w->i_rms = 0.0;
+        monitor_printf(mon, "Charging stopped (CP=9V, State B)\n");
+    } else if (strncmp(cmd, "fault", 5) == 0) {
+        w->cp_voltage = 0.0;
+        w->i_rms = 0.0;
+        monitor_printf(mon, "CP fault (CP=0V)\n");
+    } else if (strncmp(cmd, "show", 4) == 0) {
+        const char *cp_state;
+        if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";
+        else if (w->cp_voltage >= 7.5) cp_state = "B (connected)";
+        else if (w->cp_voltage >= 4.5) cp_state = "C (charging)";
+        else cp_state = "Fault";
+        monitor_printf(mon, "World model state:\n");
+        monitor_printf(mon, "  Voltage: L1=%.1f V  L2=%.1f V  L3=%.1f V\n",
+                       w->v_rms_l1, w->v_rms_l2, w->v_rms_l3);
+        monitor_printf(mon, "  Current: %.1f A\n", w->i_rms);
+        monitor_printf(mon, "  PE: %s\n", w->pe_intact ? "intact" : "broken");
+        monitor_printf(mon, "  CP: %.1fV — %s\n", w->cp_voltage, cp_state);
+        monitor_printf(mon, "  Phase: %.3f rad (50 Hz)\n", w->phase);
+    } else {
+        monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
+        monitor_printf(mon, "Usage: world voltage|current|pe|"
+                       "connect|disconnect|charge|stop|fault|show\n");
+    }
 }
 
 static inline int world_voltage_raw(double v_rms, double phase, double phase_offset)
@@ -1390,6 +1505,10 @@ static void hc32f460_world_generate_sample(HC32F460State *s)
     uint16_t pe_raw = w->pe_intact ? WORLD_PE_RAW_INTACT : 0;
     uint16_t temp = WORLD_ADC_MIDPOINT;
     uint16_t dc0 = 0;
+
+    /* CP pilot voltage → ADC1 DR0 (raw = voltage_V × 10496 / 3.3) */
+    uint16_t cp_raw = (uint16_t)(w->cp_voltage * 10496.0 / 3.3);
+    memcpy(&adc1[ADC_DR_OFFSET + 0 * 2], &cp_raw, 2);   /* DR0: CP pilot */
 
     /* Write to ADC1 DR registers (16-bit, little-endian at offset 0x50) */
     memcpy(&adc1[ADC_DR_OFFSET + 2 * 2], &pe_raw, 2);   /* DR2: PE ch1 */
@@ -2030,6 +2149,9 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     HC32F460State *s = HC32F460_SOC(dev);
     MemoryRegion *sys_mem = get_system_memory();
     DeviceState *armv7m;
+
+    /* Expose SoC instance for HMP world commands */
+    g_hc32f460_soc = s;
 
     /* ── RAM ─────────────────────────────────────────────────── */
     memory_region_init_ram(&s->sram3, OBJECT(dev), "hc32f460.sram3",

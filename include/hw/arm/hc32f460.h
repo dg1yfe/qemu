@@ -172,6 +172,13 @@ typedef struct {
     /* PE conductor continuity */
     bool pe_intact;
 
+    /* Control Pilot voltage (V) — determines IEC 61851 state:
+     *   12V = State A (no vehicle)
+     *    9V = State B (vehicle connected)
+     *    6V = State C (charging)
+     *    0V = fault */
+    double cp_voltage;
+
     /* Zero-crossing detection state */
     uint16_t prev_v_l1_raw;
     uint32_t zc_sample_count;
