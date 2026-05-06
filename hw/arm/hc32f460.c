@@ -314,11 +314,11 @@ static void hc32f460_gpio_write(void *opaque, hwaddr offset,
     case 0x06: /* POER */
         gpio_ports[port].poer = (uint16_t)value;
         break;
-    case 0x08: /* POSR — set bits */
-        gpio_ports[port].podr |= (uint16_t)value;
-        break;
-    case 0x0A: /* PORR — reset bits */
+    case 0x08: /* PORR — reset bits (pin LOW) */
         gpio_ports[port].podr &= ~(uint16_t)value;
+        break;
+    case 0x0A: /* POSR — set bits (pin HIGH) */
+        gpio_ports[port].podr |= (uint16_t)value;
         break;
     case 0x0C: /* POTR — toggle bits */
         gpio_ports[port].podr ^= (uint16_t)value;
