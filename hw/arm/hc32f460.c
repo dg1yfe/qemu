@@ -271,10 +271,29 @@ static const MemoryRegionOps hc32f460_intc_ops = {
 #define GPIO_NUM_PORTS  6
 #define GPIO_PORT_SIZE  0x10
 
+/* Default PODR per port — models external pull-ups/pull-downs on input pins.
+ *
+ * Active-low inputs (buttons, switches) need HIGH = inactive.
+ * Status/feedback pins (RCD trip, relay feedback) need LOW = no event.
+ *
+ * Port A: 0xFFFF — PA10 button (active-low) → high
+ * Port B: 0xFFFF — PB2 e-stop (active-low), PB4-6 BCD slave → high
+ * Port C: 0xDFFF — PC13 RCD test drive must be LOW (bit 13 = 0)
+ * Port D: 0xF9FF — PD9/PD10 relay feedback LOW (bits 9,10 = 0)
+ * Port E: 0xFFBF — PE6 RCD trip feedback LOW (bit 6 = 0); PE2,PE3 high
+ * Port F: 0xFFFF — PF2 role strap (read once at boot)
+ */
 static struct {
     uint16_t podr;
     uint16_t poer;
-} gpio_ports[GPIO_NUM_PORTS];
+} gpio_ports[GPIO_NUM_PORTS] = {
+    { 0xFFFF, 0 },  /* Port A */
+    { 0xFFFF, 0 },  /* Port B */
+    { 0xDFFF, 0 },  /* Port C */
+    { 0xF9FF, 0 },  /* Port D */
+    { 0xFFBF, 0 },  /* Port E */
+    { 0xFFFF, 0 },  /* Port F */
+};
 
 static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -294,6 +313,23 @@ static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
         return gpio_ports[port].poer;
     default:
         return 0;
+    }
+}
+
+/* Model hardware cross-coupling between GPIO outputs and inputs.
+ * Called after any PODR change to update feedback pins.
+ *
+ * - PC13 (RCD test drive) → PE6 (RCD trip feedback): PE6 follows PC13
+ *   with ~200ms real-world delay, but we model it as instantaneous since
+ *   the firmware already polls with vTaskDelay(5) in the test loop.
+ */
+static void hc32f460_gpio_update_feedback(void)
+{
+    /* PC13 → PE6: RCD test actuates trip output */
+    if (gpio_ports[2].podr & 0x2000) {
+        gpio_ports[4].podr |= 0x0040;   /* PE6 high (RCD tripped) */
+    } else {
+        gpio_ports[4].podr &= ~0x0040;  /* PE6 low  (RCD reset) */
     }
 }
 
@@ -326,6 +362,8 @@ static void hc32f460_gpio_write(void *opaque, hwaddr offset,
     default:
         break;
     }
+
+    hc32f460_gpio_update_feedback();
 }
 
 static const MemoryRegionOps hc32f460_gpio_ops = {
