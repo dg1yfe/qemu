@@ -1049,10 +1049,11 @@ void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel)
     /* Set BTC flag for this channel */
     s->dma_regs[dma_unit][DMA_INTSTAT1 / 4] |=
         (1u << (DMA_INTSTAT1_BTC_POS + channel));
-    /* Fire INTC source only if interrupt is unmasked.
-     * HC32F460 INTMASK1 semantics: bit SET = interrupt ENABLED. */
+    /* Fire INTC source only if interrupt is not masked.
+     * HC32F460 INTMASK1: bit SET = interrupt MASKED (disabled).
+     * Firmware leaves INTMASK1=0 (all unmasked) for normal operation. */
     uint32_t intmask1 = s->dma_regs[dma_unit][DMA_INTMASK1 / 4];
-    if (intmask1 & (1u << (DMA_INTSTAT1_BTC_POS + channel))) {
+    if (!(intmask1 & (1u << (DMA_INTSTAT1_BTC_POS + channel)))) {
         hc32f460_intc_fire_source(s, dma_src_btc[dma_unit][channel]);
     }
 }
