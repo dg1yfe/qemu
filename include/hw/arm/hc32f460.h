@@ -183,6 +183,22 @@ typedef struct {
     uint16_t prev_v_l1_raw;
     uint32_t zc_sample_count;
     uint32_t zc_capture_value;  /* Timer6 capture value for deferred ZC */
+
+    /* ── Rotary configuration switches ──────────────────────────────────
+     * Four BCD rotary switches read through a 4:1 multiplexer.  The
+     * firmware drives select lines to enable one switch at a time, then
+     * reads the four data lines as an active-low BCD nibble.
+     *
+     * CH2 (node_id) is the master/slave selector:
+     *    0 = OFF / standalone (single charger)
+     *    1 = MASTER
+     *    2-9 = SLAVE 1..8 (network ID for power-sharing)
+     */
+    uint8_t rotary_node_id;       /* CH2: 0-9 */
+    uint8_t rotary_current_step;  /* CH3: 0-4 (max charge current selector) */
+    uint8_t rotary_meter_tens;    /* CH1T: 0-9 (smartmeter RS485 addr tens) */
+    uint8_t rotary_meter_ones;    /* CH1U: 0-9 (smartmeter RS485 addr units) */
+    bool    rotary_role_slave;    /* PF2 strap: false=master, true=slave PCB */
 } WorldModelState;
 
 struct HC32F460State {

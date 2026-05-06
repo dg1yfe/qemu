@@ -316,12 +316,105 @@ static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+/* Apply the PF2 hardware role strap based on the current world model
+ * setting.  PF2 low = master PCB, PF2 high = slave PCB.  The firmware
+ * reads this once at boot in role_detect() and stores it in
+ * g_master_slave_flag, which then selects the master vs slave MUX
+ * pin set. */
+static void hc32f460_rotary_apply_role(void)
+{
+    HC32F460State *s = g_hc32f460_soc;
+    if (!s) {
+        return;
+    }
+    if (s->world.rotary_role_slave) {
+        gpio_ports[5].podr |= (1u << 2);
+    } else {
+        gpio_ports[5].podr &= ~(1u << 2);
+    }
+}
+
+/* Drive the rotary-switch BCD multiplexer data pins based on which
+ * select line is currently asserted.
+ *
+ * The wallbox PCB has four BCD rotary switches read through a 4-channel
+ * MUX.  Firmware sets exactly one select pin high to enable a switch,
+ * then reads the four data pins as an active-low BCD nibble.  The
+ * select/data pin map depends on the PF2 hardware role strap:
+ *
+ *   Master mode (PF2 low):
+ *     select  PC8/PC9/PC6/PC7 → CH1U / CH1T / CH2 / CH3
+ *     data    PD12/PD14/PD13/PD15 → bit 0 / 1 / 2 / 3 (active-low)
+ *   Slave mode (PF2 high):
+ *     select  PD5/PD6/PD3/PD4 → CH1U / CH1T / CH2 / CH3
+ *     data    PD7 / PB4 / PB6 / PB5 → bit 0 / 1 / 2 / 3 (active-low)
+ *
+ * If no select line (or more than one) is high we drive the data pins
+ * idle-high (no switch active → all bits 0 in active-low encoding).
+ */
+static void hc32f460_rotary_update(void)
+{
+    HC32F460State *s = g_hc32f460_soc;
+    if (!s) {
+        return;
+    }
+    WorldModelState *w = &s->world;
+
+    uint8_t bcd = 0;
+    bool any_selected = false;
+
+    if (!w->rotary_role_slave) {
+        /* Master: select on port C bits 6-9 */
+        uint16_t sel = gpio_ports[2].podr;
+        int n_high = 0;
+        if (sel & (1u << 8)) { bcd = w->rotary_meter_ones; n_high++; }
+        if (sel & (1u << 9)) { bcd = w->rotary_meter_tens; n_high++; }
+        if (sel & (1u << 6)) { bcd = w->rotary_node_id;    n_high++; }
+        if (sel & (1u << 7)) { bcd = w->rotary_current_step; n_high++; }
+        any_selected = (n_high == 1);
+
+        /* Drive port D bits 12/14/13/15 as active-low BCD nibble.
+         * bit cleared in PODR = pin LOW = bit set in BCD value. */
+        uint16_t pd_mask = (1u << 12) | (1u << 13) | (1u << 14) | (1u << 15);
+        uint16_t pd_low  = 0;
+        if (any_selected) {
+            if (bcd & 1u) pd_low |= (1u << 12);
+            if (bcd & 2u) pd_low |= (1u << 14);
+            if (bcd & 4u) pd_low |= (1u << 13);
+            if (bcd & 8u) pd_low |= (1u << 15);
+        }
+        gpio_ports[3].podr = (gpio_ports[3].podr | pd_mask) & ~pd_low;
+    } else {
+        /* Slave: select on port D bits 3-6 */
+        uint16_t sel = gpio_ports[3].podr;
+        int n_high = 0;
+        if (sel & (1u << 5)) { bcd = w->rotary_meter_ones; n_high++; }
+        if (sel & (1u << 6)) { bcd = w->rotary_meter_tens; n_high++; }
+        if (sel & (1u << 3)) { bcd = w->rotary_node_id;    n_high++; }
+        if (sel & (1u << 4)) { bcd = w->rotary_current_step; n_high++; }
+        any_selected = (n_high == 1);
+
+        /* Drive PD7 + PB4/PB5/PB6 as active-low BCD nibble */
+        uint16_t pd_low = 0, pb_low = 0;
+        if (any_selected) {
+            if (bcd & 1u) pd_low |= (1u << 7);
+            if (bcd & 2u) pb_low |= (1u << 4);
+            if (bcd & 4u) pb_low |= (1u << 6);
+            if (bcd & 8u) pb_low |= (1u << 5);
+        }
+        gpio_ports[3].podr = (gpio_ports[3].podr | (1u << 7)) & ~pd_low;
+        uint16_t pb_mask = (1u << 4) | (1u << 5) | (1u << 6);
+        gpio_ports[1].podr = (gpio_ports[1].podr | pb_mask) & ~pb_low;
+    }
+}
+
 /* Model hardware cross-coupling between GPIO outputs and inputs.
  * Called after any PODR change to update feedback pins.
  *
  * - PC13 (RCD test drive) → PE6 (RCD trip feedback): PE6 follows PC13
  *   with ~200ms real-world delay, but we model it as instantaneous since
  *   the firmware already polls with vTaskDelay(5) in the test loop.
+ * - Rotary switch BCD MUX: data pins follow the selected switch.
  */
 static void hc32f460_gpio_update_feedback(void)
 {
@@ -331,6 +424,8 @@ static void hc32f460_gpio_update_feedback(void)
     } else {
         gpio_ports[4].podr &= ~0x0040;  /* PE6 low  (RCD reset) */
     }
+
+    hc32f460_rotary_update();
 }
 
 static void hc32f460_gpio_write(void *opaque, hwaddr offset,
@@ -1380,6 +1475,15 @@ static void hc32f460_world_init(WorldModelState *w)
     w->prev_v_l1_raw = WORLD_ADC_MIDPOINT;
     w->zc_sample_count = 0;
     w->zc_capture_value = 0;
+
+    /* Rotary switches: factory-default standalone single-charger setup.
+     * CH2=0 (OFF, no RS485 network), CH3=4 (max charge current),
+     * smartmeter address 00, master role (PF2 low). */
+    w->rotary_node_id      = 0;
+    w->rotary_current_step = 4;
+    w->rotary_meter_tens   = 0;
+    w->rotary_meter_ones   = 0;
+    w->rotary_role_slave   = false;
 }
 
 /**
@@ -1395,6 +1499,12 @@ static void hc32f460_world_init(WorldModelState *w)
  *   world stop                          — stop charging (CP→9V, stay connected)
  *   world fault                         — CP fault condition (CP→0V)
  *   world show                          — display current world state
+ *   world rotary <name> <value>         — set a rotary config switch:
+ *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
+ *      step <0..4>     CH3 max charge current step
+ *      meter <0..99>   CH1 smartmeter RS485 address (tens × 10 + ones)
+ *      role master|slave   PF2 hardware role strap
+ *   world rotary show                   — show current switch positions
  */
 void hmp_world(Monitor *mon, const QDict *qdict)
 {
@@ -1407,7 +1517,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|show\n");
+                       "connect|disconnect|charge|stop|fault|rotary|show\n");
         return;
     }
 
@@ -1470,6 +1580,85 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         w->cp_voltage = 0.0;
         w->i_rms = 0.0;
         monitor_printf(mon, "CP fault (CP=0V)\n");
+    } else if (strncmp(cmd, "rotary", 6) == 0) {
+        const char *args = cmd + 6;
+        while (*args == ' ') args++;
+        char which[16] = {0};
+        char extra[32] = {0};
+        int n = sscanf(args, "%15s %31s", which, extra);
+        if (n < 1) {
+            monitor_printf(mon,
+                "Usage: world rotary <node|step|meter|role|show> [<value>]\n");
+            return;
+        }
+        int ival = -1;
+        if (n >= 2) {
+            char *endp = NULL;
+            long parsed = strtol(extra, &endp, 0);
+            if (endp != extra && *endp == '\0') {
+                ival = (int)parsed;
+            }
+        }
+        const char *node_role[] = {
+            "OFF / standalone (charger 1)", "MASTER (charger 2)",
+            "SLAVE 1 (charger 3)", "SLAVE 2 (charger 4)",
+            "SLAVE 3 (charger 5)", "SLAVE 4 (charger 6)",
+            "SLAVE 5 (charger 7)", "SLAVE 6 (charger 8)",
+            "SLAVE 7 (charger 9)", "SLAVE 8 (charger 10)",
+        };
+        if (strcmp(which, "node") == 0) {
+            if (ival < 0 || ival > 9) {
+                monitor_printf(mon, "Usage: world rotary node <0..9>\n");
+                return;
+            }
+            w->rotary_node_id = (uint8_t)ival;
+            hc32f460_rotary_update();
+            monitor_printf(mon, "CH2 node_id = %d  (%s)\n",
+                           ival, node_role[ival]);
+        } else if (strcmp(which, "step") == 0) {
+            if (ival < 0 || ival > 4) {
+                monitor_printf(mon, "Usage: world rotary step <0..4>\n");
+                return;
+            }
+            w->rotary_current_step = (uint8_t)ival;
+            hc32f460_rotary_update();
+            monitor_printf(mon, "CH3 current_step = %d\n", ival);
+        } else if (strcmp(which, "meter") == 0) {
+            if (ival < 0 || ival > 99) {
+                monitor_printf(mon, "Usage: world rotary meter <0..99>\n");
+                return;
+            }
+            w->rotary_meter_tens = (uint8_t)(ival / 10);
+            w->rotary_meter_ones = (uint8_t)(ival % 10);
+            hc32f460_rotary_update();
+            monitor_printf(mon, "CH1 smartmeter addr = %02d\n", ival);
+        } else if (strcmp(which, "role") == 0) {
+            if (strcmp(extra, "master") == 0) {
+                w->rotary_role_slave = false;
+            } else if (strcmp(extra, "slave") == 0) {
+                w->rotary_role_slave = true;
+            } else {
+                monitor_printf(mon, "Usage: world rotary role master|slave\n");
+                return;
+            }
+            hc32f460_rotary_apply_role();
+            hc32f460_rotary_update();
+            monitor_printf(mon, "Role strap (PF2) = %s\n",
+                           w->rotary_role_slave ? "slave (high)" : "master (low)");
+        } else if (strcmp(which, "show") == 0) {
+            monitor_printf(mon, "Rotary switches:\n");
+            monitor_printf(mon, "  CH2 node_id      = %d  (%s)\n",
+                           w->rotary_node_id, node_role[w->rotary_node_id]);
+            monitor_printf(mon, "  CH3 current_step = %d\n",
+                           w->rotary_current_step);
+            monitor_printf(mon, "  CH1 meter addr   = %d%d\n",
+                           w->rotary_meter_tens, w->rotary_meter_ones);
+            monitor_printf(mon, "  PF2 role strap   = %s\n",
+                           w->rotary_role_slave ? "slave (high)" : "master (low)");
+        } else {
+            monitor_printf(mon,
+                "Usage: world rotary <node|step|meter|role|show> [<value>]\n");
+        }
     } else if (strncmp(cmd, "show", 4) == 0) {
         const char *cp_state;
         if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";
@@ -1483,10 +1672,14 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         monitor_printf(mon, "  PE: %s\n", w->pe_intact ? "intact" : "broken");
         monitor_printf(mon, "  CP: %.1fV — %s\n", w->cp_voltage, cp_state);
         monitor_printf(mon, "  Phase: %.3f rad (50 Hz)\n", w->phase);
+        monitor_printf(mon, "  Rotary: node=%d step=%d meter=%d%d role=%s\n",
+                       w->rotary_node_id, w->rotary_current_step,
+                       w->rotary_meter_tens, w->rotary_meter_ones,
+                       w->rotary_role_slave ? "slave" : "master");
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|show\n");
+                       "connect|disconnect|charge|stop|fault|rotary|show\n");
     }
 }
 
@@ -2197,6 +2390,10 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
 
     /* Expose SoC instance for HMP world commands */
     g_hc32f460_soc = s;
+
+    /* Apply PF2 role strap and initial BCD MUX data pins from world state */
+    hc32f460_rotary_apply_role();
+    hc32f460_rotary_update();
 
     /* ── RAM ─────────────────────────────────────────────────── */
     memory_region_init_ram(&s->sram3, OBJECT(dev), "hc32f460.sram3",
