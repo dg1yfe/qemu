@@ -2425,6 +2425,22 @@ static void configure_accelerators(const char *progname)
 {
     bool init_failed = false;
 
+    /* USWB11A2 wallbox machine requires icount mode.  Without it, the
+     * TMRA5 ADC sample callback (10 kHz configured) is wall-clock-bound
+     * at ~770 samples/sec due to TCG overhead, so ZC events fire every
+     * ~256 ms (virtual) instead of 20 ms while SysTick stays at 1 ms.
+     * That triggers the firmware's _g_rms_compute_flag>10 watchdog every
+     * cycle, zeroing g_v_rms_l1_cycle and stranding g_u_rms_l1 at ~92 V.
+     * Auto-inject -icount shift=auto when not specified on the command line. */
+    if (current_machine &&
+        QTAILQ_EMPTY(&qemu_find_opts("icount")->head)) {
+        const char *machine_name = MACHINE_GET_CLASS(current_machine)->name;
+        if (machine_name && g_str_equal(machine_name, "uswb11a2")) {
+            qemu_opts_parse_noisily(qemu_find_opts("icount"),
+                                    "shift=auto", true);
+        }
+    }
+
     qemu_opts_foreach(qemu_find_opts("icount"),
                       do_configure_icount, NULL, &error_fatal);
 
