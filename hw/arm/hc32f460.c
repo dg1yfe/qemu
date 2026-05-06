@@ -1545,11 +1545,13 @@ static void hc32f460_world_generate_sample(HC32F460State *s)
     uint16_t temp = WORLD_ADC_MIDPOINT;
     uint16_t dc0 = 0;
 
-    /* CP pilot voltage → ADC1 DR0 (raw = voltage_V × 10496 / 3.3) */
-    uint16_t cp_raw = (uint16_t)(w->cp_voltage * 10496.0 / 3.3);
-    memcpy(&adc1[ADC_DR_OFFSET + 0 * 2], &cp_raw, 2);   /* DR0: CP pilot */
+    /* CP pilot voltage → ADC2 DR6.
+     * Firmware calibration: output_mV = raw * 7.14 - 15000.
+     * Inverse: raw = (cp_mV + 15000) / 7.14 */
+    uint16_t cp_raw = (uint16_t)((w->cp_voltage * 1000.0 + 15000.0) / 7.14);
 
     /* Write to ADC1 DR registers (16-bit, little-endian at offset 0x50) */
+    memcpy(&adc1[ADC_DR_OFFSET + 0 * 2], &dc0, 2);      /* DR0: unused */
     memcpy(&adc1[ADC_DR_OFFSET + 2 * 2], &pe_raw, 2);   /* DR2: PE ch1 */
     memcpy(&adc1[ADC_DR_OFFSET + 3 * 2], &pe_raw, 2);   /* DR3: PE ch2 */
     memcpy(&adc1[ADC_DR_OFFSET + 4 * 2], &i_l2, 2);     /* DR4: I_L2 */
@@ -1561,8 +1563,8 @@ static void hc32f460_world_generate_sample(HC32F460State *s)
     memcpy(&adc1[ADC_DR_OFFSET + 14 * 2], &i_l3, 2);    /* DR14: I_L3 */
     memcpy(&adc1[ADC_DR_OFFSET + 15 * 2], &v_l3, 2);    /* DR15: V_L3 */
 
-    /* ADC2 DR6: auxiliary measurement (unused in idle scenario) */
-    memcpy(&adc2[ADC_DR_OFFSET + 6 * 2], &dc0, 2);
+    /* ADC2 DR6: CP pilot voltage measurement */
+    memcpy(&adc2[ADC_DR_OFFSET + 6 * 2], &cp_raw, 2);
 
     /* ADC scan complete — notify through AOS so the firmware's configured
      * DMA channel mapping determines which transfers happen. */
