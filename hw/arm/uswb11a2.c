@@ -18,6 +18,27 @@
 #include "system/address-spaces.h"
 #include "system/reset.h"
 #include "qemu/error-report.h"
+#include "qom/object.h"
+
+/* ── Custom MachineState carrying user-settable hardware config ──
+ *
+ * The wallbox PCB has four BCD rotary switches (CH1 smartmeter addr,
+ * CH2 RS485 node ID, CH3 max charge current step) plus a PF2 hardware
+ * role strap.  Their positions are physical hardware that's set before
+ * power-on, so we expose them as -M uswb11a2,rotary-*=... properties
+ * and apply them to the SoC's world model before realize.
+ */
+typedef struct USWB11A2MachineState {
+    MachineState parent;
+    char *rotary_node;   /* "0".."9"   */
+    char *rotary_step;   /* "0".."4"   */
+    char *rotary_meter;  /* "0".."99"  */
+    char *rotary_role;   /* "master" / "slave" */
+} USWB11A2MachineState;
+
+#define TYPE_USWB11A2_MACHINE MACHINE_TYPE_NAME("uswb11a2")
+DECLARE_INSTANCE_CHECKER(USWB11A2MachineState, USWB11A2_MACHINE,
+                         TYPE_USWB11A2_MACHINE)
 
 /* ── Firmware function stubs ─────────────────────────────────────
  *
@@ -47,8 +68,85 @@ static void uswb11a2_cpu_reset(void *opaque)
 /* AT24C02 EEPROM instance (board-level, file-backed) */
 static AT24C02State eeprom;
 
+/* ── Property accessors (string-typed, parsed at apply time) ──────
+ *
+ * QEMU machine properties on a class are typically wired as string
+ * getters/setters; we just store the raw string here and validate +
+ * convert in apply_rotary_props() during machine init.
+ */
+
+#define ROTARY_PROP_STR(field, propname)                                    \
+    static char *get_##field(Object *obj, Error **errp)                     \
+    {                                                                       \
+        USWB11A2MachineState *m = USWB11A2_MACHINE(obj);                    \
+        return g_strdup(m->field ? m->field : "");                          \
+    }                                                                       \
+    static void set_##field(Object *obj, const char *value, Error **errp)   \
+    {                                                                       \
+        USWB11A2MachineState *m = USWB11A2_MACHINE(obj);                    \
+        g_free(m->field);                                                   \
+        m->field = g_strdup(value);                                         \
+    }
+
+ROTARY_PROP_STR(rotary_node,  "rotary-node")
+ROTARY_PROP_STR(rotary_step,  "rotary-step")
+ROTARY_PROP_STR(rotary_meter, "rotary-meter")
+ROTARY_PROP_STR(rotary_role,  "rotary-role")
+
+#undef ROTARY_PROP_STR
+
+/* Parse and apply rotary properties to the SoC world model.
+ * Called between qdev_new() and sysbus_realize() so the realize-time
+ * BCD MUX initialization picks up the user-supplied settings. */
+static void apply_rotary_props(USWB11A2MachineState *m, HC32F460State *soc)
+{
+    char *endp;
+    long v;
+
+    if (m->rotary_node && *m->rotary_node) {
+        v = strtol(m->rotary_node, &endp, 0);
+        if (*endp != '\0' || v < 0 || v > 9) {
+            error_report("rotary-node must be an integer in 0..9 (got '%s')",
+                         m->rotary_node);
+            exit(1);
+        }
+        soc->world.rotary_node_id = (uint8_t)v;
+    }
+    if (m->rotary_step && *m->rotary_step) {
+        v = strtol(m->rotary_step, &endp, 0);
+        if (*endp != '\0' || v < 0 || v > 4) {
+            error_report("rotary-step must be an integer in 0..4 (got '%s')",
+                         m->rotary_step);
+            exit(1);
+        }
+        soc->world.rotary_current_step = (uint8_t)v;
+    }
+    if (m->rotary_meter && *m->rotary_meter) {
+        v = strtol(m->rotary_meter, &endp, 0);
+        if (*endp != '\0' || v < 0 || v > 99) {
+            error_report("rotary-meter must be an integer in 0..99 (got '%s')",
+                         m->rotary_meter);
+            exit(1);
+        }
+        soc->world.rotary_meter_tens = (uint8_t)(v / 10);
+        soc->world.rotary_meter_ones = (uint8_t)(v % 10);
+    }
+    if (m->rotary_role && *m->rotary_role) {
+        if (strcmp(m->rotary_role, "master") == 0) {
+            soc->world.rotary_role_slave = false;
+        } else if (strcmp(m->rotary_role, "slave") == 0) {
+            soc->world.rotary_role_slave = true;
+        } else {
+            error_report("rotary-role must be 'master' or 'slave' (got '%s')",
+                         m->rotary_role);
+            exit(1);
+        }
+    }
+}
+
 static void uswb11a2_init(MachineState *machine)
 {
+    USWB11A2MachineState *m = USWB11A2_MACHINE(machine);
     DeviceState *dev;
     HC32F460State *soc;
     Clock *sysclk, *refclk;
@@ -64,12 +162,16 @@ static void uswb11a2_init(MachineState *machine)
     refclk = clock_new(OBJECT(machine), "REFCLK");
     clock_set_hz(refclk, 1 * 1000 * 1000);  /* 1 MHz reference */
 
-    /* Initialize and realize the SoC */
+    /* Create the SoC instance.  instance_init runs hc32f460_world_init()
+     * which sets factory-default rotary positions; we override them with
+     * user-supplied values BEFORE realize so the realize-time BCD MUX
+     * setup reflects the chosen configuration. */
     dev = qdev_new(TYPE_HC32F460_SOC);
     qdev_connect_clock_in(dev, "sysclk", sysclk);
     qdev_connect_clock_in(dev, "refclk", refclk);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     soc = HC32F460_SOC(dev);
+    apply_rotary_props(m, soc);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 
     /* Initialize AT24C02 EEPROM (I2C address 0x50, file-backed) */
     at24c02_init(&eeprom, "eeprom.bin", 0x50);
@@ -119,11 +221,34 @@ static void uswb11a2_machine_init(MachineClass *mc)
         ARM_CPU_TYPE_NAME("cortex-m4"),
         NULL
     };
+    ObjectClass *oc = OBJECT_CLASS(mc);
 
     mc->desc = "USWB11A2 wallbox EV charger (HC32F460)";
     mc->init = uswb11a2_init;
     mc->valid_cpu_types = valid_cpu_types;
     mc->ignore_memory_transaction_failures = true;
+
+    object_class_property_add_str(oc, "rotary-node",
+                                  get_rotary_node, set_rotary_node);
+    object_class_property_set_description(oc, "rotary-node",
+        "RS485 node ID rotary switch CH2 — 0=standalone, 1=master, "
+        "2..9=slave 1..8 (default: 0)");
+
+    object_class_property_add_str(oc, "rotary-step",
+                                  get_rotary_step, set_rotary_step);
+    object_class_property_set_description(oc, "rotary-step",
+        "Max charge-current rotary switch CH3, 0..4 (default: 4)");
+
+    object_class_property_add_str(oc, "rotary-meter",
+                                  get_rotary_meter, set_rotary_meter);
+    object_class_property_set_description(oc, "rotary-meter",
+        "Smartmeter RS485 address rotary switch CH1, 0..99 (default: 0)");
+
+    object_class_property_add_str(oc, "rotary-role",
+                                  get_rotary_role, set_rotary_role);
+    object_class_property_set_description(oc, "rotary-role",
+        "Hardware role strap PF2 — 'master' or 'slave' (default: master)");
 }
 
-DEFINE_MACHINE_ARM("uswb11a2", uswb11a2_machine_init)
+DEFINE_MACHINE_EXTENDED("uswb11a2", MACHINE, USWB11A2MachineState,
+                        uswb11a2_machine_init, false, arm_machine_interfaces)
