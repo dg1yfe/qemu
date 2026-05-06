@@ -1531,7 +1531,11 @@ static void hc32f460_world_generate_sample(HC32F460State *s)
     uint8_t *adc1 = (uint8_t *)s->adc_regs[0];
     uint8_t *adc2 = (uint8_t *)s->adc_regs[1];
 
-    /* Generate raw ADC values */
+    /* Generate raw ADC values for the three phase-to-neutral voltage
+     * inputs.  The firmware derives line-to-line RMS values
+     * (g_u_l1_l2_rms, g_u_l2_l3_rms, g_u_l3_l1_rms) in software from
+     * the L-N instantaneous samples — they are NOT separate ADC
+     * channels, so the world model does not need to write them. */
     uint16_t v_l1 = (uint16_t)world_voltage_raw(w->v_rms_l1, w->phase, WORLD_PHASE_L1);
     uint16_t v_l2 = (uint16_t)world_voltage_raw(w->v_rms_l2, w->phase, WORLD_PHASE_L2);
     uint16_t v_l3 = (uint16_t)world_voltage_raw(w->v_rms_l3, w->phase, WORLD_PHASE_L3);
