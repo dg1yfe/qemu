@@ -606,6 +606,91 @@ typedef struct {
 
 static USARTOpaque usart_opaque[HC32F460_NUM_USART];
 
+/* DWIN frame logger — decodes USART4 TX into one line per frame.
+ *
+ * DWIN frame format emitted by modbus_send_register:
+ *   [0] 0x5A  [1] 0xA5  [2] LEN  [3] CMD=0x82  [4..5] VP_REG (big-endian)
+ *   [6..6+nbytes-1] DATA (nbytes = LEN-5)        [end-2..end-1] CRC16 (LE)
+ *
+ * Toggled at runtime via `world dwinlog on|off`.
+ */
+static bool dwin_log_enabled = false;
+
+#define DWIN_LOG_BUF_SIZE 256
+
+static struct {
+    uint8_t  buf[DWIN_LOG_BUF_SIZE];
+    int      idx;          /* bytes captured so far in current candidate frame */
+    int      expected;     /* total expected bytes for the frame, or -1 if unknown */
+} dwin_log;
+
+static void dwin_log_dump_frame(int64_t now_ns)
+{
+    int len = dwin_log.expected;
+    if (len < 8 || dwin_log.buf[0] != 0x5A || dwin_log.buf[1] != 0xA5 ||
+        dwin_log.buf[3] != 0x82) {
+        return;
+    }
+    uint16_t vp = ((uint16_t)dwin_log.buf[4] << 8) | dwin_log.buf[5];
+    int data_len = len - 8;       /* total - (5A A5 LEN 82 R R) - CRC(2) */
+    fprintf(stderr, "[DWIN tx t=%lld.%03llds] VP=0x%04X data=",
+            (long long)(now_ns / 1000000000),
+            (long long)((now_ns / 1000000) % 1000), vp);
+    if (data_len <= 0) {
+        fprintf(stderr, "(empty)");
+    } else if (data_len == 2) {
+        uint16_t v = ((uint16_t)dwin_log.buf[6] << 8) | dwin_log.buf[7];
+        fprintf(stderr, "0x%04X (%u)", v, v);
+    } else if (data_len == 4) {
+        uint16_t a = ((uint16_t)dwin_log.buf[6] << 8) | dwin_log.buf[7];
+        uint16_t b = ((uint16_t)dwin_log.buf[8] << 8) | dwin_log.buf[9];
+        fprintf(stderr, "0x%04X 0x%04X", a, b);
+    } else {
+        for (int i = 0; i < data_len && i < 16; i++) {
+            fprintf(stderr, "%02X", dwin_log.buf[6 + i]);
+        }
+        if (data_len > 16) fprintf(stderr, "...");
+    }
+    fprintf(stderr, "  (len=%u)\n", (unsigned)dwin_log.buf[2]);
+}
+
+static void dwin_log_byte(uint8_t b)
+{
+    if (!dwin_log_enabled) {
+        return;
+    }
+    /* Resync if first two bytes don't match header */
+    if (dwin_log.idx == 0 && b != 0x5A) {
+        return;
+    }
+    if (dwin_log.idx == 1 && b != 0xA5) {
+        dwin_log.idx = 0;
+        dwin_log.expected = -1;
+        if (b == 0x5A) dwin_log.idx = 1;  /* possibly start of new frame */
+        return;
+    }
+    if (dwin_log.idx >= DWIN_LOG_BUF_SIZE) {
+        dwin_log.idx = 0;
+        dwin_log.expected = -1;
+        return;
+    }
+    dwin_log.buf[dwin_log.idx++] = b;
+    if (dwin_log.idx == 3) {
+        /* LEN byte: total frame length = 3 (header) + LEN (CMD+VP+DATA+CRC) */
+        dwin_log.expected = 3 + b;
+        if (dwin_log.expected > DWIN_LOG_BUF_SIZE) {
+            dwin_log.idx = 0;
+            dwin_log.expected = -1;
+        }
+    }
+    if (dwin_log.expected > 0 && dwin_log.idx >= dwin_log.expected) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        dwin_log_dump_frame(now);
+        dwin_log.idx = 0;
+        dwin_log.expected = -1;
+    }
+}
+
 /* HC32F460 event source IDs (from en_event_src_t in DDL) */
 #define EVT_SRC_USART1_TI   280
 #define EVT_SRC_USART2_TI   285
@@ -710,6 +795,7 @@ static void hc32f460_usart_write(void *opaque, hwaddr offset,
         /* USART4 (idx 3): output to display emulator via chardev,
          * then schedule TX-complete after byte-on-wire time. */
         if (idx == 3) {
+            dwin_log_byte(byte);
             if (qemu_chr_fe_backend_connected(&s->usart4_chr)) {
                 qemu_chr_fe_write_all(&s->usart4_chr, &byte, 1);
             } else if (s->usart4_pty_fd >= 0) {
@@ -1498,6 +1584,11 @@ static void hc32f460_world_init(WorldModelState *w)
  *   world charge [<amps>]               — vehicle requests charge (CP→6V, State C)
  *   world stop                          — stop charging (CP→9V, stay connected)
  *   world fault                         — CP fault condition (CP→0V)
+ *   world peek                          — read firmware globals (app_state,
+ *                                         RMS, CP, power, charge time, ...)
+ *                                         from the binary's RAM
+ *   world dwinlog on|off                — toggle USART4 DWIN frame decoder
+ *                                         (decoded frames printed to stderr)
  *   world show                          — display current world state
  *   world rotary <name> <value>         — set a rotary config switch:
  *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
@@ -1517,7 +1608,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rotary|show\n");
+                       "connect|disconnect|charge|stop|fault|rotary|peek|dwinlog|show\n");
         return;
     }
 
@@ -1545,7 +1636,8 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         }
         w->i_rms = amps;
         monitor_printf(mon, "Current: %.1f A\n", w->i_rms);
-    } else if (strncmp(cmd, "pe", 2) == 0) {
+    } else if (strncmp(cmd, "pe ", 3) == 0 ||
+               (strcmp(cmd, "pe") == 0)) {
         const char *args = cmd + 2;
         while (*args == ' ') args++;
         if (strncmp(args, "on", 2) == 0) {
@@ -1659,6 +1751,116 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             monitor_printf(mon,
                 "Usage: world rotary <node|step|meter|role|show> [<value>]\n");
         }
+    } else if (strncmp(cmd, "dwinlog", 7) == 0) {
+        const char *args = cmd + 7;
+        while (*args == ' ') args++;
+        if (strncmp(args, "on", 2) == 0) {
+            dwin_log_enabled = true;
+            dwin_log.idx = 0;
+            dwin_log.expected = -1;
+        } else if (strncmp(args, "off", 3) == 0) {
+            dwin_log_enabled = false;
+        } else {
+            monitor_printf(mon, "Usage: world dwinlog on|off\n");
+            return;
+        }
+        monitor_printf(mon, "DWIN frame logger: %s\n",
+                       dwin_log_enabled ? "ON (decoded frames printed to stderr)"
+                                        : "OFF");
+    } else if (strncmp(cmd, "peek", 4) == 0) {
+        /* Read firmware globals from RAM at addresses verified against
+         * dumps/flash.bin in Ghidra.  All values reflect the binary's
+         * runtime state, not the world model. */
+        uint8_t  master_slave_flag = 0, app_state = 0, app_subcode = 0;
+        uint8_t  phase_mode = 0, cp_pilot_state = 0, cp_state_valid = 0;
+        uint8_t  zc_flag = 0, compute_flag = 0, charge_step = 0, max_current = 0;
+        uint8_t  net485_node_id = 0, smartmeter_addr = 0;
+        uint8_t  charge_h = 0, charge_m = 0, charge_s = 0;
+        uint32_t systick_ms = 0, state_handler = 0;
+        float    cp_raw = 0, cp_stable = 0, mains_freq = 0, active_power = 0;
+        float    u_l1 = 0, u_l2 = 0, u_l3 = 0;
+        float    u_aux1 = 0, u_aux2 = 0, u_aux3 = 0;
+        float    i_l1 = 0, i_l2 = 0, i_l3 = 0;
+
+#define PEEK(addr, var) address_space_read(&address_space_memory, (addr), \
+        MEMTXATTRS_UNSPECIFIED, &(var), sizeof(var))
+        PEEK(0x1FFF8038, master_slave_flag);
+        PEEK(0x1FFF8198, systick_ms);
+        PEEK(0x1FFF81BD, max_current);
+        PEEK(0x1FFF81C2, charge_step);
+        PEEK(0x1FFF81C6, app_state);
+        PEEK(0x1FFF81C8, state_handler);
+        PEEK(0x1FFF81CC, app_subcode);
+        PEEK(0x1FFF81DA, smartmeter_addr);
+        PEEK(0x1FFF8204, zc_flag);
+        PEEK(0x1FFF820C, active_power);
+        PEEK(0x1FFF8218, mains_freq);
+        PEEK(0x1FFF8230, u_l1);
+        PEEK(0x1FFF8234, u_l2);
+        PEEK(0x1FFF8238, u_l3);
+        PEEK(0x1FFF8244, u_aux1);
+        PEEK(0x1FFF8248, u_aux2);
+        PEEK(0x1FFF824C, u_aux3);
+        PEEK(0x1FFF8250, i_l1);
+        PEEK(0x1FFF8254, i_l2);
+        PEEK(0x1FFF8258, i_l3);
+        PEEK(0x1FFF8270, compute_flag);
+        PEEK(0x1FFF8274, cp_pilot_state);
+        PEEK(0x1FFF827A, cp_state_valid);
+        PEEK(0x1FFF828C, cp_stable);
+        PEEK(0x1FFF8290, cp_raw);
+        PEEK(0x1FFF8384, net485_node_id);
+        PEEK(0x2000C1C6, charge_h);
+        PEEK(0x2000C1C8, charge_s);   /* layout per modbus_send_charge_time */
+        PEEK(0x2000C1CA, charge_m);
+        PEEK(0x2000DD44, phase_mode);
+#undef PEEK
+
+        const char *cp_label = "?";
+        switch (cp_pilot_state) {
+        case 12: cp_label = "A (no vehicle)"; break;
+        case  9: cp_label = "B (connected)"; break;
+        case  6: cp_label = "C (charging)"; break;
+        case  0: cp_label = "fault";         break;
+        }
+
+        monitor_printf(mon, "Firmware state (read from binary RAM):\n");
+        monitor_printf(mon, "  app_state        = %u  (subcode=%u, handler=0x%08X)\n",
+                       app_state, app_subcode, state_handler);
+        monitor_printf(mon, "  master_slave_flag= %u (%s)\n",
+                       master_slave_flag,
+                       master_slave_flag ? "slave PCB" : "master PCB");
+        monitor_printf(mon, "  phase_mode       = %u (%s)\n",
+                       phase_mode,
+                       phase_mode == 1 ? "3-phase" : "1-phase or detecting");
+        monitor_printf(mon, "  systick_ms       = %u  (0x%08X)\n",
+                       systick_ms, systick_ms);
+        monitor_printf(mon, "\n");
+        monitor_printf(mon, "CP pilot:\n");
+        monitor_printf(mon, "  raw=%.2fV  stable=%.2fV  state=%u (%s)  valid=%u\n",
+                       cp_raw, cp_stable, cp_pilot_state, cp_label,
+                       cp_state_valid);
+        monitor_printf(mon, "\n");
+        monitor_printf(mon, "RMS measurement:\n");
+        monitor_printf(mon, "  freq=%.2fHz  zc_flag=%u  compute_flag=%u\n",
+                       mains_freq, zc_flag, compute_flag);
+        monitor_printf(mon, "  U_L1/L2/L3       = %6.1f / %6.1f / %6.1f V\n",
+                       u_l1, u_l2, u_l3);
+        monitor_printf(mon, "  U_aux1/2/3 (L-L) = %6.1f / %6.1f / %6.1f V\n",
+                       u_aux1, u_aux2, u_aux3);
+        monitor_printf(mon, "  I_L1/L2/L3       = %6.2f / %6.2f / %6.2f A\n",
+                       i_l1, i_l2, i_l3);
+        monitor_printf(mon, "\n");
+        monitor_printf(mon, "Power & charge session:\n");
+        monitor_printf(mon, "  active_power     = %.1f W\n", active_power);
+        monitor_printf(mon, "  charge_time      = %02u:%02u:%02u (h:m:s)\n",
+                       charge_h, charge_m, charge_s);
+        monitor_printf(mon, "\n");
+        monitor_printf(mon, "Switch / config (firmware view):\n");
+        monitor_printf(mon, "  net485 node id   = %u\n", net485_node_id);
+        monitor_printf(mon, "  charge step sw2  = %u\n", charge_step);
+        monitor_printf(mon, "  smartmeter addr  = %u\n", smartmeter_addr);
+        monitor_printf(mon, "  max charge A     = %u\n", max_current);
     } else if (strncmp(cmd, "show", 4) == 0) {
         const char *cp_state;
         if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";
@@ -1679,7 +1881,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rotary|show\n");
+                       "connect|disconnect|charge|stop|fault|rotary|peek|dwinlog|show\n");
     }
 }
 
