@@ -12,6 +12,7 @@
 #include "qapi/error.h"
 #include "hw/arm/hc32f460.h"
 #include "hw/arm/at24c02.h"
+#include "hw/arm/mfrc522.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/core/qdev-clock.h"
@@ -57,7 +58,8 @@ static const uint32_t stub_addresses[] = {
     0x00022D30,  /* usb_msc_reset */
     0x00020D38,  /* usb_host_controller_init */
     0x000228E4,  /* usbh_isr_handler */
-    0x00017870,  /* mfrc522_init */
+    /* mfrc522_init at 0x00017870 used to be stubbed; it now runs against
+     * the emulated MFRC522 attached via hc32f460_i2c_attach_rfid(). */
 };
 
 static void uswb11a2_cpu_reset(void *opaque)
@@ -68,6 +70,10 @@ static void uswb11a2_cpu_reset(void *opaque)
 
 /* AT24C02 EEPROM instance (board-level, file-backed) */
 static AT24C02State eeprom;
+
+/* MFRC522 RFID reader instance (board-level, no persistence — card data
+ * is supplied at runtime via the `world rfid` HMP). */
+static MFRC522State rfid;
 
 /* ── Property accessors (string-typed, parsed at apply time) ──────
  *
@@ -195,6 +201,17 @@ static void uswb11a2_init(MachineState *machine)
     /* Initialize AT24C02 EEPROM (I2C address 0x50, file-backed) */
     at24c02_init(&eeprom, "eeprom.bin", 0x50);
     hc32f460_i2c_attach_eeprom(&eeprom);
+
+    /* MFRC522 RFID reader on the bit-banged GPIO I2C bus
+     * (PD11=SCL, PD10/PD12=SDA per role strap, PA9=NRST).
+     * The firmware's mfrc522_init now runs (no longer stubbed) and
+     * configures the chip via I2C transactions handled by the device.
+     *
+     * The wallbox firmware sends 0x50 / 0x51 as the literal address
+     * byte (8-bit form with R/W in bit 0) — equivalent to the 7-bit
+     * slave address 0x28. */
+    mfrc522_init(&rfid, 0x28);
+    hc32f460_i2c_attach_rfid(&rfid);
 
     /* Load firmware directly into flash RAM, bypassing ROM blob mechanism.
      * armv7m_load_kernel uses load_image_targphys_as which creates a ROM

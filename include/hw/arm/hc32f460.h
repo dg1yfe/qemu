@@ -296,6 +296,7 @@ struct HC32F460State {
 
 /* ── Forward declarations for attached devices ─────────────────── */
 struct AT24C02State;
+struct MFRC522State;
 
 /* ── Public API for world model ─────────────────────────────────── */
 
@@ -304,6 +305,13 @@ struct AT24C02State;
  * model after initializing the EEPROM device.
  */
 void hc32f460_i2c_attach_eeprom(struct AT24C02State *eeprom);
+
+/**
+ * Attach an MFRC522 RFID reader to the bit-banged GPIO I2C bus
+ * (PD11=SCL, PD10/PD12=SDA depending on PF2 role strap, PA9=NRST).
+ * Called by the board model after mfrc522_init().
+ */
+void hc32f460_i2c_attach_rfid(struct MFRC522State *rfid);
 
 /**
  * Trigger a DMA channel transfer.  The DMA model reads SAR/DAR/DTCTL

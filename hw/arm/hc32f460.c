@@ -23,6 +23,8 @@
 #include "monitor/monitor.h"
 #include "monitor/hmp.h"
 #include "qobject/qdict.h"
+#include "hw/arm/at24c02.h"
+#include "hw/arm/mfrc522.h"
 
 #include <math.h>
 
@@ -299,6 +301,12 @@ static struct {
     { 0xFFFF, 0 },  /* Port F */
 };
 
+/* MFRC522 attached on the bit-banged GPIO I²C bus (forward decl —
+ * the attach function and bus-update helper are defined further down,
+ * but `hc32f460_gpio_read` needs visibility for the open-drain merge). */
+static MFRC522State *i2c_rfid;
+static inline bool gpio_line_high(int port, int bit);
+
 static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
     int port = offset / GPIO_PORT_SIZE;
@@ -309,8 +317,29 @@ static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
     }
 
     switch (reg) {
-    case 0x00: /* PIDR — loopback from PODR */
-        return gpio_ports[port].podr;
+    case 0x00: /* PIDR — loopback from PODR with optional MFRC522 SDA
+                * merge.  HW: the wallbox has a single-transistor
+                * open-collector BJT inverter on the OUTPUT path only.
+                * The input path goes directly to the bus.  So:
+                *   Bus level = (master_PODR == 0) AND (slave released)
+                *               // master_PODR=1 turns BJT on → bus LOW
+                *   PIDR (input direct from bus) = bus level. */
+    {
+        uint16_t pidr = gpio_ports[port].podr;
+        if (port == 3 && i2c_rfid && g_hc32f460_soc) {
+            bool slave = g_hc32f460_soc->world.rotary_role_slave;
+            int  sda_bit = slave ? 12 : 10;
+            bool master_drives_low = (pidr >> sda_bit) & 1; /* PD10=1 → BJT on → bus LOW */
+            bool slave_sda_bus     = mfrc522_get_sda(i2c_rfid);
+            bool bus_high          = !master_drives_low && slave_sda_bus;
+            if (bus_high) {
+                pidr |= (1u << sda_bit);
+            } else {
+                pidr &= ~(1u << sda_bit);
+            }
+        }
+        return pidr;
+    }
     case 0x04: /* PODR */
         return gpio_ports[port].podr;
     case 0x06: /* POER */
@@ -318,6 +347,66 @@ static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
     default:
         return 0;
     }
+}
+
+/* MFRC522 attached on the bit-banged GPIO I²C bus (PD11=SCL,
+ * PD10/PD12=SDA, PA9=NRST).  Pointer is declared above, near gpio_read,
+ * so the open-drain merge in PIDR reads can see the slave's SDA. */
+void hc32f460_i2c_attach_rfid(MFRC522State *rfid)
+{
+    i2c_rfid = rfid;
+}
+
+/* Forward GPIO transitions on PD11 / PD10 / PD12 / PA9 to the MFRC522.
+ * The device's set_scl/set_sda do their own edge detection, so calling
+ * unconditionally with the latest level is safe (no-op when unchanged).
+ *
+ * Pin map:
+ *   SCL  = PD11           (master & slave)
+ *   SDA  = PD10 master    / PD12 slave   (selected by PF2 role strap)
+ *   NRST = PA9 (active low)
+ *
+ * Polarity quirk: the wallbox PCB has BJT inverters on both SDA and
+ * SCL between the MCU and the MFRC522 chip — confirmed by the firmware
+ * driving SDA LOW for I²C bit '1' (i2c_rfid_transmit_byte @ 0x15070
+ * + i2c_rfid_sda_low/_high @ 0x17a08/0x17a2c).  We restore standard
+ * I²C semantics by inverting both lines on the way to the MFRC522
+ * device model and on the way back through the PIDR read.
+ *
+ * For now NRST is treated normally (active-low, no inverter assumed).
+ *
+ * Order matters: push SDA first so any START/STOP edge is registered
+ * against the current SCL level before SCL transitions. */
+static inline bool gpio_line_high(int port, int bit)
+{
+    /* Plain PODR for now — POER isn't authoritative because the firmware
+     * uses bit-set/reset registers we may not be tracking comprehensively
+     * for output-enable.  The PCB has external pull-ups and the firmware
+     * always drives both lines, so PODR is the actual line. */
+    return (gpio_ports[port].podr >> bit) & 1;
+}
+
+static void hc32f460_rfid_bus_update(void)
+{
+    if (!i2c_rfid || !g_hc32f460_soc) {
+        return;
+    }
+    bool slave   = g_hc32f460_soc->world.rotary_role_slave;
+    /* HW inverters on SDA and SCL — flip MCU level to get bus level */
+    bool scl_bus = !gpio_line_high(3, 11);
+    int  sda_bit = slave ? 12 : 10;
+    bool sda_bus = !gpio_line_high(3, sda_bit);
+    /* NRST: PA9 — no inverter assumed */
+    bool nrst    = gpio_line_high(0, 9);
+
+    static bool prev_nrst = true;
+    if (prev_nrst && !nrst) {
+        mfrc522_reset(i2c_rfid);
+    }
+    prev_nrst = nrst;
+
+    mfrc522_set_sda(i2c_rfid, sda_bus);
+    mfrc522_set_scl(i2c_rfid, scl_bus);
 }
 
 /* QEMUTimer used by `world button trigger` to release PE3 after a
@@ -430,6 +519,8 @@ static void hc32f460_rotary_update(void)
  *   with ~200ms real-world delay, but we model it as instantaneous since
  *   the firmware already polls with vTaskDelay(5) in the test loop.
  * - Rotary switch BCD MUX: data pins follow the selected switch.
+ * - MFRC522 RFID bit-banged I²C: GPIO transitions on PD11/PD10/PD12/PA9
+ *   are forwarded to the attached MFRC522 device.
  */
 static void hc32f460_gpio_update_feedback(void)
 {
@@ -441,6 +532,7 @@ static void hc32f460_gpio_update_feedback(void)
     }
 
     hc32f460_rotary_update();
+    hc32f460_rfid_bus_update();
 }
 
 static void hc32f460_gpio_write(void *opaque, hwaddr offset,
@@ -1599,11 +1691,11 @@ static void hc32f460_world_init(WorldModelState *w)
  *   world charge [<amps>]               — vehicle requests charge (CP→6V, State C)
  *   world stop                          — stop charging (CP→9V, stay connected)
  *   world fault                         — CP fault condition (CP→0V)
- *   world rfid swipe authorized|factory|unauthorized|none
- *                                       — inject an RFID swipe by writing
- *                                         g_rfid_auth_result (factory/auth
- *                                         look the same to the firmware)
- *   world rfid status                   — read g_rfid_auth_result
+ *   world rfid present <ascii|hex:HEX>  — make a card visible to the
+ *                                         emulated MFRC522 reader
+ *   world rfid remove                   — take the card off the reader
+ *   world rfid status                   — show g_rfid_auth_result and
+ *                                         currently-presented card
  *   world cover on|off|status           — drive PE2 (cover detect switch 38)
  *   world button press|release|trigger|status
  *                                       — drive PE3 (button 37, update /
@@ -1698,50 +1790,63 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         w->i_rms = 0.0;
         monitor_printf(mon, "CP fault (CP=0V)\n");
     } else if (strncmp(cmd, "rfid", 4) == 0) {
-        /* Inject RFID auth result directly.  We can't simulate the I2C
-         * MFRC522 reader from inside QEMU (it's stubbed), so we write to
-         * g_rfid_auth_result (0x1FFF83AC) which is what addr_task_handler
-         * polls.  The binary's rfid_authenticate() boils every card type
-         * down to two flag values:
-         *   1 = approved card (factory OR enrolled — the firmware can't
-         *       tell them apart at this level)
-         *   2 = rejected card (UID neither factory nor on the whitelist)
-         *   0 = no swipe pending (post-handle clear)
-         * Factory-card behaviour beyond flag=1 (e.g. entering enrolment
-         * mode) is gated on button 37 long-press, NOT on the card UID. */
+        /* Drive the emulated MFRC522 attached on the bit-banged I²C
+         * bus.  The firmware reads card data through the chip exactly
+         * as it would on real hardware; we just make a card visible
+         * (or remove it) on demand.  Card content is the 10-byte
+         * block-4 the firmware compares against the factory ASCII
+         * "0123456789" or the enrolled UID @ 0x2000C10C. */
+        if (!i2c_rfid) {
+            monitor_printf(mon, "RFID: device not attached\n");
+            return;
+        }
         const char *args = cmd + 4;
         while (*args == ' ') args++;
         char which[16] = {0};
-        char extra[16] = {0};
-        sscanf(args, "%15s %15s", which, extra);
-        if (strcmp(which, "swipe") == 0) {
-            uint8_t flag = 0;
-            const char *desc = NULL;
-            if (strcmp(extra, "authorized") == 0 ||
-                strcmp(extra, "factory") == 0) {
-                flag = 1;
-                desc = (strcmp(extra, "factory") == 0)
-                    ? "factory swipe (flag=1; firmware sees 'approved' — "
-                      "factory vs enrolled is decided inside "
-                      "rfid_authenticate and can't be injected here)"
-                    : "authorized swipe (flag=1)";
-            } else if (strcmp(extra, "unauthorized") == 0 ||
-                       strcmp(extra, "rejected") == 0) {
-                flag = 2;
-                desc = "unauthorized swipe (flag=2; firmware sees 'rejected')";
-            } else if (strcmp(extra, "none") == 0 ||
-                       strcmp(extra, "clear") == 0) {
-                flag = 0;
-                desc = "cleared (flag=0; no swipe pending)";
-            } else {
-                monitor_printf(mon,
-                    "Usage: world rfid swipe authorized|factory|"
-                    "unauthorized|none\n");
+        char extra[64] = {0};
+        sscanf(args, "%15s %63s", which, extra);
+
+        if (strcmp(which, "present") == 0) {
+            uint8_t block4[10] = {0};
+            if (extra[0] == '\0') {
+                monitor_printf(mon, "Usage: world rfid present <id> | "
+                                    "hex:HEX\n");
                 return;
             }
-            address_space_write(&address_space_memory, 0x1FFF83AC,
-                                MEMTXATTRS_UNSPECIFIED, &flag, 1);
-            monitor_printf(mon, "RFID: %s\n", desc);
+            if (strncmp(extra, "hex:", 4) == 0) {
+                const char *hex = extra + 4;
+                size_t hex_len = strlen(hex);
+                if (hex_len > 20 || (hex_len & 1)) {
+                    monitor_printf(mon, "RFID: hex must be 1..20 hex chars "
+                                        "(even count)\n");
+                    return;
+                }
+                for (size_t i = 0; i < hex_len; i += 2) {
+                    char buf[3] = { hex[i], hex[i + 1], 0 };
+                    char *endp;
+                    long b = strtol(buf, &endp, 16);
+                    if (*endp != '\0' || b < 0 || b > 0xFF) {
+                        monitor_printf(mon, "RFID: invalid hex byte '%s'\n",
+                                       buf);
+                        return;
+                    }
+                    block4[i / 2] = (uint8_t)b;
+                }
+            } else {
+                /* ASCII: copy up to 10 bytes, the rest stays NUL */
+                size_t n = strlen(extra);
+                if (n > 10) n = 10;
+                memcpy(block4, extra, n);
+            }
+            mfrc522_present_card(i2c_rfid, block4);
+            monitor_printf(mon, "RFID: card presented (block-4 = ");
+            for (int i = 0; i < 10; i++) {
+                monitor_printf(mon, "%02X", block4[i]);
+            }
+            monitor_printf(mon, ")\n");
+        } else if (strcmp(which, "remove") == 0) {
+            mfrc522_remove_card(i2c_rfid);
+            monitor_printf(mon, "RFID: card removed\n");
         } else if (strcmp(which, "status") == 0) {
             uint8_t flag = 0;
             address_space_read(&address_space_memory, 0x1FFF83AC,
@@ -1752,14 +1857,31 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             else if (flag != 0) meaning = "unexpected value";
             monitor_printf(mon, "g_rfid_auth_result = %u — %s\n",
                            flag, meaning);
+            if (mfrc522_card_present(i2c_rfid)) {
+                uint8_t block4[10];
+                mfrc522_get_card_block4(i2c_rfid, block4);
+                monitor_printf(mon, "Card present, block-4 = ");
+                for (int i = 0; i < 10; i++) {
+                    monitor_printf(mon, "%02X", block4[i]);
+                }
+                monitor_printf(mon, " (ASCII '");
+                for (int i = 0; i < 10; i++) {
+                    char c = (char)block4[i];
+                    monitor_printf(mon, "%c",
+                                   (c >= 0x20 && c < 0x7F) ? c : '.');
+                }
+                monitor_printf(mon, "')\n");
+            } else {
+                monitor_printf(mon, "Card present: no\n");
+            }
         } else {
             monitor_printf(mon,
-                "Usage: world rfid <swipe|status> [<card>]\n"
-                "  swipe authorized   — approved card (flag=1)\n"
-                "  swipe factory      — factory card (flag=1; same as authorized at this layer)\n"
-                "  swipe unauthorized — unknown card (flag=2)\n"
-                "  swipe none         — clear pending swipe (flag=0)\n"
-                "  status             — show current g_rfid_auth_result\n");
+                "Usage: world rfid <present|remove|status> [<id>]\n"
+                "  present <ascii>     — present card with up to 10 ASCII chars as block-4\n"
+                "                        (e.g. `world rfid present 0123456789` for the factory card)\n"
+                "  present hex:HEX     — present card with up to 10 binary block-4 bytes\n"
+                "  remove              — take the card off the reader\n"
+                "  status              — show g_rfid_auth_result and currently-presented card\n");
         }
     } else if (strncmp(cmd, "cover", 5) == 0) {
         /* Cover detect switch 38 on PE2 (port E, bit 2).
@@ -2381,8 +2503,6 @@ static const MemoryRegionOps hc32f460_tmra_ops = {
  * For emulation: SR reports bus-free + TX-empty to prevent firmware
  * from blocking.  Read/write store for configuration registers.
  */
-
-#include "hw/arm/at24c02.h"
 
 /* I2C register offsets */
 #define I2C_CR1   0x00
