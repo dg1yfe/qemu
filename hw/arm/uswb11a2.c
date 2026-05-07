@@ -30,11 +30,11 @@
  */
 typedef struct USWB11A2MachineState {
     MachineState parent;
-    char *rotary_node;   /* "0".."9"   */
-    char *rotary_step;   /* "0".."4"   */
-    char *rotary_meter;  /* "0".."99"  */
-    char *rotary_role;   /* "master" / "slave" */
-    bool  world_3phase;  /* true = init with V_L2=V_L3=230V    */
+    char *rotary_node;          /* "0".."9"           */
+    char *rotary_current_max;   /* "0".."4" — CH3 max-charge-current step */
+    char *rotary_meter;         /* "0".."99"          */
+    char *rotary_role;          /* "master" / "slave" */
+    bool  world_3phase;         /* true = init with V_L2=V_L3=230V */
 } USWB11A2MachineState;
 
 #define TYPE_USWB11A2_MACHINE MACHINE_TYPE_NAME("uswb11a2")
@@ -89,10 +89,10 @@ static AT24C02State eeprom;
         m->field = g_strdup(value);                                         \
     }
 
-ROTARY_PROP_STR(rotary_node,  "rotary-node")
-ROTARY_PROP_STR(rotary_step,  "rotary-step")
-ROTARY_PROP_STR(rotary_meter, "rotary-meter")
-ROTARY_PROP_STR(rotary_role,  "rotary-role")
+ROTARY_PROP_STR(rotary_node,        "rotary-node")
+ROTARY_PROP_STR(rotary_current_max, "rotary-current-max")
+ROTARY_PROP_STR(rotary_meter,       "rotary-meter")
+ROTARY_PROP_STR(rotary_role,        "rotary-role")
 
 #undef ROTARY_PROP_STR
 
@@ -122,11 +122,11 @@ static void apply_rotary_props(USWB11A2MachineState *m, HC32F460State *soc)
         }
         soc->world.rotary_node_id = (uint8_t)v;
     }
-    if (m->rotary_step && *m->rotary_step) {
-        v = strtol(m->rotary_step, &endp, 0);
+    if (m->rotary_current_max && *m->rotary_current_max) {
+        v = strtol(m->rotary_current_max, &endp, 0);
         if (*endp != '\0' || v < 0 || v > 4) {
-            error_report("rotary-step must be an integer in 0..4 (got '%s')",
-                         m->rotary_step);
+            error_report("rotary-current-max must be an integer in 0..4 "
+                         "(got '%s')", m->rotary_current_max);
             exit(1);
         }
         soc->world.rotary_current_step = (uint8_t)v;
@@ -253,10 +253,13 @@ static void uswb11a2_machine_init(MachineClass *mc)
         "RS485 node ID rotary switch CH2 — 0=standalone, 1=master, "
         "2..9=slave 1..8 (default: 0)");
 
-    object_class_property_add_str(oc, "rotary-step",
-                                  get_rotary_step, set_rotary_step);
-    object_class_property_set_description(oc, "rotary-step",
-        "Max charge-current rotary switch CH3, 0..4 (default: 4)");
+    object_class_property_add_str(oc, "rotary-current-max",
+                                  get_rotary_current_max,
+                                  set_rotary_current_max);
+    object_class_property_set_description(oc, "rotary-current-max",
+        "Max charge-current rotary switch CH3, 0..4 (default: 4) — "
+        "selects a row in the firmware's phase × role current-ceiling table "
+        "(e.g. master 1-phase: 0/1=9A, 2=13A, 3/4=16A)");
 
     object_class_property_add_str(oc, "rotary-meter",
                                   get_rotary_meter, set_rotary_meter);

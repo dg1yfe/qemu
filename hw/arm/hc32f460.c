@@ -280,7 +280,11 @@ static const MemoryRegionOps hc32f460_intc_ops = {
  * Port B: 0xFFFF — PB2 e-stop (active-low), PB4-6 BCD slave → high
  * Port C: 0xDFFF — PC13 RCD test drive must be LOW (bit 13 = 0)
  * Port D: 0xF9FF — PD9/PD10 relay feedback LOW (bits 9,10 = 0)
- * Port E: 0xFFBF — PE6 RCD trip feedback LOW (bit 6 = 0); PE2,PE3 high
+ * Port E: 0xFFBF — PE6 RCD trip feedback LOW (bit 6 = 0),
+ *                  PE2 cover detect HIGH (bit 2 = 1, switch 38 idle =
+ *                  cover in place, settings menu hidden — boot default;
+ *                  display-emulator confirmed: HIGH=normal, LOW=settings),
+ *                  PE3 button 37 idle HIGH
  * Port F: 0xFFFF — PF2 role strap (read once at boot)
  */
 static struct {
@@ -1605,18 +1609,18 @@ static void hc32f460_world_init(WorldModelState *w)
  *                                       — drive PE3 (button 37, update /
  *                                         RFID enrolment).  trigger = brief
  *                                         100 ms press then auto-release.
+ *   world show                          — display current world state
+ *   world rotary <name> <value>         — set a rotary config switch:
+ *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
+ *      current-max <0..4>  CH3 max-charge-current step
+ *      meter <0..99>   CH1 smartmeter RS485 address (tens × 10 + ones)
+ *      role master|slave   PF2 hardware role strap
+ *   world rotary show                   — show current switch positions
  *   world peek                          — read firmware globals (app_state,
  *                                         RMS, CP, power, charge time, ...)
  *                                         from the binary's RAM
  *   world dwinlog on|off                — toggle USART4 DWIN frame decoder
  *                                         (decoded frames printed to stderr)
- *   world show                          — display current world state
- *   world rotary <name> <value>         — set a rotary config switch:
- *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
- *      step <0..4>     CH3 max charge current step
- *      meter <0..99>   CH1 smartmeter RS485 address (tens × 10 + ones)
- *      role master|slave   PF2 hardware role strap
- *   world rotary show                   — show current switch positions
  */
 void hmp_world(Monitor *mon, const QDict *qdict)
 {
@@ -1629,7 +1633,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|cover|button|rotary|peek|dwinlog|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|cover|button|rotary|peek|show\n");
         return;
     }
 
@@ -1829,7 +1833,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         int n = sscanf(args, "%15s %31s", which, extra);
         if (n < 1) {
             monitor_printf(mon,
-                "Usage: world rotary <node|step|meter|role|show> [<value>]\n");
+                "Usage: world rotary <node|current-max|meter|role|show> [<value>]\n");
             return;
         }
         int ival = -1;
@@ -1856,14 +1860,15 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             hc32f460_rotary_update();
             monitor_printf(mon, "CH2 node_id = %d  (%s)\n",
                            ival, node_role[ival]);
-        } else if (strcmp(which, "step") == 0) {
+        } else if (strcmp(which, "current-max") == 0) {
             if (ival < 0 || ival > 4) {
-                monitor_printf(mon, "Usage: world rotary step <0..4>\n");
+                monitor_printf(mon,
+                    "Usage: world rotary current-max <0..4>\n");
                 return;
             }
             w->rotary_current_step = (uint8_t)ival;
             hc32f460_rotary_update();
-            monitor_printf(mon, "CH3 current_step = %d\n", ival);
+            monitor_printf(mon, "CH3 current-max = %d\n", ival);
         } else if (strcmp(which, "meter") == 0) {
             if (ival < 0 || ival > 99) {
                 monitor_printf(mon, "Usage: world rotary meter <0..99>\n");
@@ -1890,7 +1895,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             monitor_printf(mon, "Rotary switches:\n");
             monitor_printf(mon, "  CH2 node_id      = %d  (%s)\n",
                            w->rotary_node_id, node_role[w->rotary_node_id]);
-            monitor_printf(mon, "  CH3 current_step = %d\n",
+            monitor_printf(mon, "  CH3 current-max  = %d\n",
                            w->rotary_current_step);
             monitor_printf(mon, "  CH1 meter addr   = %d%d\n",
                            w->rotary_meter_tens, w->rotary_meter_ones);
@@ -1898,7 +1903,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                            w->rotary_role_slave ? "slave (high)" : "master (low)");
         } else {
             monitor_printf(mon,
-                "Usage: world rotary <node|step|meter|role|show> [<value>]\n");
+                "Usage: world rotary <node|current-max|meter|role|show> [<value>]\n");
         }
     } else if (strncmp(cmd, "dwinlog", 7) == 0) {
         const char *args = cmd + 7;
@@ -2023,14 +2028,14 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         monitor_printf(mon, "  PE: %s\n", w->pe_intact ? "intact" : "broken");
         monitor_printf(mon, "  CP: %.1fV — %s\n", w->cp_voltage, cp_state);
         monitor_printf(mon, "  Phase: %.3f rad (50 Hz)\n", w->phase);
-        monitor_printf(mon, "  Rotary: node=%d step=%d meter=%d%d role=%s\n",
+        monitor_printf(mon, "  Rotary: node=%d current-max=%d meter=%d%d role=%s\n",
                        w->rotary_node_id, w->rotary_current_step,
                        w->rotary_meter_tens, w->rotary_meter_ones,
                        w->rotary_role_slave ? "slave" : "master");
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|cover|button|rotary|peek|dwinlog|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|cover|button|rotary|peek|show\n");
     }
 }
 
