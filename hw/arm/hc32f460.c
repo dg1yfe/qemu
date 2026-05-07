@@ -1584,6 +1584,11 @@ static void hc32f460_world_init(WorldModelState *w)
  *   world charge [<amps>]               — vehicle requests charge (CP→6V, State C)
  *   world stop                          — stop charging (CP→9V, stay connected)
  *   world fault                         — CP fault condition (CP→0V)
+ *   world rfid swipe authorized|factory|unauthorized|none
+ *                                       — inject an RFID swipe by writing
+ *                                         g_rfid_auth_result (factory/auth
+ *                                         look the same to the firmware)
+ *   world rfid status                   — read g_rfid_auth_result
  *   world peek                          — read firmware globals (app_state,
  *                                         RMS, CP, power, charge time, ...)
  *                                         from the binary's RAM
@@ -1608,7 +1613,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rotary|peek|dwinlog|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|rotary|peek|dwinlog|show\n");
         return;
     }
 
@@ -1672,6 +1677,70 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         w->cp_voltage = 0.0;
         w->i_rms = 0.0;
         monitor_printf(mon, "CP fault (CP=0V)\n");
+    } else if (strncmp(cmd, "rfid", 4) == 0) {
+        /* Inject RFID auth result directly.  We can't simulate the I2C
+         * MFRC522 reader from inside QEMU (it's stubbed), so we write to
+         * g_rfid_auth_result (0x1FFF83AC) which is what addr_task_handler
+         * polls.  The binary's rfid_authenticate() boils every card type
+         * down to two flag values:
+         *   1 = approved card (factory OR enrolled — the firmware can't
+         *       tell them apart at this level)
+         *   2 = rejected card (UID neither factory nor on the whitelist)
+         *   0 = no swipe pending (post-handle clear)
+         * Factory-card behaviour beyond flag=1 (e.g. entering enrolment
+         * mode) is gated on button 37 long-press, NOT on the card UID. */
+        const char *args = cmd + 4;
+        while (*args == ' ') args++;
+        char which[16] = {0};
+        char extra[16] = {0};
+        sscanf(args, "%15s %15s", which, extra);
+        if (strcmp(which, "swipe") == 0) {
+            uint8_t flag = 0;
+            const char *desc = NULL;
+            if (strcmp(extra, "authorized") == 0 ||
+                strcmp(extra, "factory") == 0) {
+                flag = 1;
+                desc = (strcmp(extra, "factory") == 0)
+                    ? "factory swipe (flag=1; firmware sees 'approved' — "
+                      "factory vs enrolled is decided inside "
+                      "rfid_authenticate and can't be injected here)"
+                    : "authorized swipe (flag=1)";
+            } else if (strcmp(extra, "unauthorized") == 0 ||
+                       strcmp(extra, "rejected") == 0) {
+                flag = 2;
+                desc = "unauthorized swipe (flag=2; firmware sees 'rejected')";
+            } else if (strcmp(extra, "none") == 0 ||
+                       strcmp(extra, "clear") == 0) {
+                flag = 0;
+                desc = "cleared (flag=0; no swipe pending)";
+            } else {
+                monitor_printf(mon,
+                    "Usage: world rfid swipe authorized|factory|"
+                    "unauthorized|none\n");
+                return;
+            }
+            address_space_write(&address_space_memory, 0x1FFF83AC,
+                                MEMTXATTRS_UNSPECIFIED, &flag, 1);
+            monitor_printf(mon, "RFID: %s\n", desc);
+        } else if (strcmp(which, "status") == 0) {
+            uint8_t flag = 0;
+            address_space_read(&address_space_memory, 0x1FFF83AC,
+                               MEMTXATTRS_UNSPECIFIED, &flag, 1);
+            const char *meaning = "no swipe pending";
+            if (flag == 1) meaning = "approved swipe pending (firmware will consume)";
+            else if (flag == 2) meaning = "rejected swipe pending";
+            else if (flag != 0) meaning = "unexpected value";
+            monitor_printf(mon, "g_rfid_auth_result = %u — %s\n",
+                           flag, meaning);
+        } else {
+            monitor_printf(mon,
+                "Usage: world rfid <swipe|status> [<card>]\n"
+                "  swipe authorized   — approved card (flag=1)\n"
+                "  swipe factory      — factory card (flag=1; same as authorized at this layer)\n"
+                "  swipe unauthorized — unknown card (flag=2)\n"
+                "  swipe none         — clear pending swipe (flag=0)\n"
+                "  status             — show current g_rfid_auth_result\n");
+        }
     } else if (strncmp(cmd, "rotary", 6) == 0) {
         const char *args = cmd + 6;
         while (*args == ' ') args++;
@@ -1881,7 +1950,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rotary|peek|dwinlog|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|rotary|peek|dwinlog|show\n");
     }
 }
 
