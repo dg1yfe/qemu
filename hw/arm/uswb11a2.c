@@ -34,6 +34,7 @@ typedef struct USWB11A2MachineState {
     char *rotary_step;   /* "0".."4"   */
     char *rotary_meter;  /* "0".."99"  */
     char *rotary_role;   /* "master" / "slave" */
+    bool  world_3phase;  /* true = init with V_L2=V_L3=230V    */
 } USWB11A2MachineState;
 
 #define TYPE_USWB11A2_MACHINE MACHINE_TYPE_NAME("uswb11a2")
@@ -95,6 +96,15 @@ ROTARY_PROP_STR(rotary_role,  "rotary-role")
 
 #undef ROTARY_PROP_STR
 
+static bool get_world_3phase(Object *obj, Error **errp)
+{
+    return USWB11A2_MACHINE(obj)->world_3phase;
+}
+static void set_world_3phase(Object *obj, bool value, Error **errp)
+{
+    USWB11A2_MACHINE(obj)->world_3phase = value;
+}
+
 /* Parse and apply rotary properties to the SoC world model.
  * Called between qdev_new() and sysbus_realize() so the realize-time
  * BCD MUX initialization picks up the user-supplied settings. */
@@ -141,6 +151,15 @@ static void apply_rotary_props(USWB11A2MachineState *m, HC32F460State *soc)
                          m->rotary_role);
             exit(1);
         }
+    }
+
+    /* 3-phase grid: bring up V_L2 and V_L3 to 230V (factory default leaves
+     * them at 0 = 1-phase).  Firmware's phase_detect_and_init then sees
+     * three live phases and sets g_phase_mode_detected = 1, which switches
+     * the DWIN sender to the 3-phase VP set (0x6300/0x6400/0x6500). */
+    if (m->world_3phase) {
+        soc->world.v_rms_l2 = 230.0;
+        soc->world.v_rms_l3 = 230.0;
     }
 }
 
@@ -248,6 +267,12 @@ static void uswb11a2_machine_init(MachineClass *mc)
                                   get_rotary_role, set_rotary_role);
     object_class_property_set_description(oc, "rotary-role",
         "Hardware role strap PF2 — 'master' or 'slave' (default: master)");
+
+    object_class_property_add_bool(oc, "world-3phase",
+                                   get_world_3phase, set_world_3phase);
+    object_class_property_set_description(oc, "world-3phase",
+        "World model: bring up V_L2/V_L3 at 230V so the firmware "
+        "detects 3-phase mains (default: off → 1-phase only)");
 }
 
 DEFINE_MACHINE_EXTENDED("uswb11a2", MACHINE, USWB11A2MachineState,
