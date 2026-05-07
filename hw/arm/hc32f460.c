@@ -316,6 +316,17 @@ static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+/* QEMUTimer used by `world button trigger` to release PE3 after a
+ * short hold.  Allocated in hc32f460_soc_realize. */
+static QEMUTimer *button_release_timer;
+
+/* Release callback: drive PE3 high (button physically released).
+ * Idempotent — safe to call when the button is already high. */
+static void button_release_cb(void *opaque)
+{
+    gpio_ports[4].podr |= (1u << 3);
+}
+
 /* Apply the PF2 hardware role strap based on the current world model
  * setting.  PF2 low = master PCB, PF2 high = slave PCB.  The firmware
  * reads this once at boot in role_detect() and stores it in
@@ -1589,6 +1600,11 @@ static void hc32f460_world_init(WorldModelState *w)
  *                                         g_rfid_auth_result (factory/auth
  *                                         look the same to the firmware)
  *   world rfid status                   — read g_rfid_auth_result
+ *   world cover on|off|status           — drive PE2 (cover detect switch 38)
+ *   world button press|release|trigger|status
+ *                                       — drive PE3 (button 37, update /
+ *                                         RFID enrolment).  trigger = brief
+ *                                         100 ms press then auto-release.
  *   world peek                          — read firmware globals (app_state,
  *                                         RMS, CP, power, charge time, ...)
  *                                         from the binary's RAM
@@ -1613,7 +1629,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|rotary|peek|dwinlog|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|cover|button|rotary|peek|dwinlog|show\n");
         return;
     }
 
@@ -1740,6 +1756,70 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                 "  swipe unauthorized — unknown card (flag=2)\n"
                 "  swipe none         — clear pending swipe (flag=0)\n"
                 "  status             — show current g_rfid_auth_result\n");
+        }
+    } else if (strncmp(cmd, "cover", 5) == 0) {
+        /* Cover detect switch 38 on PE2 (port E, bit 2).
+         * Polarity verified empirically against the display emulator:
+         *   cover ON  (in place,   firmware in normal app state) → PE2 HIGH
+         *   cover OFF (removed,    firmware shows settings menu)  → PE2 LOW
+         * (Wallbox DDL/manual: switch 38 in idle = cover present.)
+         */
+        const char *args = cmd + 5;
+        while (*args == ' ') args++;
+        if (strcmp(args, "on") == 0) {
+            gpio_ports[4].podr |= (1u << 2);
+            hc32f460_gpio_update_feedback();
+            monitor_printf(mon,
+                "Cover ON (PE2 HIGH — cover in place, settings hidden)\n");
+        } else if (strcmp(args, "off") == 0) {
+            gpio_ports[4].podr &= ~(1u << 2);
+            hc32f460_gpio_update_feedback();
+            monitor_printf(mon,
+                "Cover OFF (PE2 LOW — cover removed, settings active)\n");
+        } else if (strcmp(args, "status") == 0) {
+            bool in_place = (gpio_ports[4].podr & (1u << 2)) != 0;
+            monitor_printf(mon, "Cover: %s (PE2 %s)\n",
+                           in_place ? "ON (settings hidden)"
+                                    : "OFF (settings active)",
+                           in_place ? "HIGH" : "LOW");
+        } else {
+            monitor_printf(mon, "Usage: world cover on|off|status\n");
+        }
+    } else if (strncmp(cmd, "button", 6) == 0) {
+        /* Button 37 (Update / RFID enrollment) on PE3 (port E, bit 3).
+         * Active-low: pressed = LOW, released = HIGH.  The firmware's
+         * gpio_events debouncer needs at least ~16 ms (8 × 2 ms) of stable
+         * input before reporting an edge — `trigger` holds for 100 ms which
+         * is comfortably above that. */
+        const char *args = cmd + 6;
+        while (*args == ' ') args++;
+        if (strcmp(args, "press") == 0) {
+            gpio_ports[4].podr &= ~(1u << 3);
+            hc32f460_gpio_update_feedback();
+            timer_del(button_release_timer);
+            monitor_printf(mon, "Button held (PE3 LOW)\n");
+        } else if (strcmp(args, "release") == 0) {
+            gpio_ports[4].podr |= (1u << 3);
+            hc32f460_gpio_update_feedback();
+            timer_del(button_release_timer);
+            monitor_printf(mon, "Button released (PE3 HIGH)\n");
+        } else if (strcmp(args, "trigger") == 0) {
+            gpio_ports[4].podr &= ~(1u << 3);
+            hc32f460_gpio_update_feedback();
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            timer_mod(button_release_timer, now + 100 * 1000 * 1000LL);
+            monitor_printf(mon,
+                "Button triggered (PE3 LOW for 100ms then HIGH)\n");
+        } else if (strcmp(args, "status") == 0) {
+            bool released = (gpio_ports[4].podr & (1u << 3)) != 0;
+            bool pending  = timer_pending(button_release_timer);
+            monitor_printf(mon, "Button: %s (PE3 %s%s)\n",
+                           released ? "released" : "held",
+                           released ? "HIGH" : "LOW",
+                           pending  ? ", auto-release pending" : "");
+        } else {
+            monitor_printf(mon,
+                "Usage: world button press|release|trigger|status\n");
         }
     } else if (strncmp(cmd, "rotary", 6) == 0) {
         const char *args = cmd + 6;
@@ -1950,7 +2030,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|rotary|peek|dwinlog|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|cover|button|rotary|peek|dwinlog|show\n");
     }
 }
 
@@ -2665,6 +2745,10 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     /* Apply PF2 role strap and initial BCD MUX data pins from world state */
     hc32f460_rotary_apply_role();
     hc32f460_rotary_update();
+
+    /* Auto-release timer for `world button trigger` (PE3 brief press) */
+    button_release_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                        button_release_cb, NULL);
 
     /* ── RAM ─────────────────────────────────────────────────── */
     memory_region_init_ram(&s->sram3, OBJECT(dev), "hc32f460.sram3",
