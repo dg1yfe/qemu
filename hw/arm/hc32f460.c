@@ -308,6 +308,31 @@ static MFRC522State *i2c_rfid;
 static AT24C02State *i2c_eeprom;
 static inline bool gpio_line_high(int port, int bit);
 
+/* Per-pin direction lookup.  HC32F460 stores per-pin config in PCR
+ * registers laid out as `0x40053C00 + port*0x40 + pin*4`, which fall
+ * inside the gpio_cfg MMIO region (base 0x40053BF0, size 0x160).  PCR
+ * bit 1 (POUT) selects driven output (1) vs Hi-Z input (0); on a real
+ * I²C bidirectional line the firmware flips this bit between reads
+ * and writes, so PODR alone isn't authoritative.
+ *
+ * At reset the gpio_cfg backing buffer is zero, so every pin starts as
+ * input — matching real silicon defaults.  The firmware configures
+ * each pin via gpio_configure_pin @ 0x16bac before driving it. */
+static inline bool gpio_pin_is_output(int port, int bit)
+{
+    if (!g_hc32f460_soc || port < 0 || port >= GPIO_NUM_PORTS
+        || bit < 0 || bit >= 16) {
+        return false;
+    }
+    unsigned off = 0x10 + port * 0x40 + bit * 4;
+    if (off + 2 > HC32F460_GPIO_CFG_SIZE) {
+        return false;
+    }
+    uint16_t pcr;
+    memcpy(&pcr, &g_hc32f460_soc->gpio_cfg_regs[off], 2);
+    return (pcr & 0x0002) != 0;
+}
+
 static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
     int port = offset / GPIO_PORT_SIZE;
@@ -331,6 +356,15 @@ static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
             bool slave = g_hc32f460_soc->world.rotary_role_slave;
             int  sda_bit = slave ? 12 : 10;
             bool master_drives_low = (pidr >> sda_bit) & 1; /* PD10=1 → BJT on → bus LOW */
+            /* When pin is configured as input, the MCU output driver
+             * is disabled — PODR is irrelevant on real silicon.
+             * Ignore master's drive in that case so the firmware's
+             * "switch to input mode without resetting PODR" pattern
+             * works (i2c_rfid_receive_byte after a previous ACK that
+             * left PD10 high). */
+            if (!gpio_pin_is_output(port, sda_bit)) {
+                master_drives_low = false;
+            }
             bool slave_sda_bus     = mfrc522_get_sda(i2c_rfid);
             bool bus_high          = !master_drives_low && slave_sda_bus;
             if (bus_high) {
@@ -346,6 +380,9 @@ static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
          * AND slave released (at24c02_get_sda() == true). */
         if (port == 4 && i2c_eeprom) {
             bool master_drives_low = (pidr >> 0) & 1;       /* PE0=1 → bus LOW */
+            if (!gpio_pin_is_output(port, 0)) {
+                master_drives_low = false;
+            }
             bool slave_sda_bus     = at24c02_get_sda(i2c_eeprom);
             bool bus_high          = !master_drives_low && slave_sda_bus;
             if (bus_high) {
@@ -408,10 +445,16 @@ static void hc32f460_rfid_bus_update(void)
         return;
     }
     bool slave   = g_hc32f460_soc->world.rotary_role_slave;
-    /* HW inverters on SDA and SCL — flip MCU level to get bus level */
-    bool scl_bus = !gpio_line_high(3, 11);
+    /* HW inverters on SDA and SCL — flip MCU level to get bus level.
+     * When the master pin is configured as input, the MCU output driver
+     * is disabled — the bus floats released (HIGH on a real open-drain
+     * bus with pull-ups).  Treat the master side as released so the
+     * slave only sees its own drive. */
+    bool scl_bus = gpio_pin_is_output(3, 11) ? !gpio_line_high(3, 11)
+                                             : true;
     int  sda_bit = slave ? 12 : 10;
-    bool sda_bus = !gpio_line_high(3, sda_bit);
+    bool sda_bus = gpio_pin_is_output(3, sda_bit)
+                   ? !gpio_line_high(3, sda_bit) : true;
     /* NRST: PA9 — no inverter assumed */
     bool nrst    = gpio_line_high(0, 9);
 
@@ -444,8 +487,14 @@ static void hc32f460_eeprom_bus_update(void)
     if (!i2c_eeprom) {
         return;
     }
-    bool sda_bus = !gpio_line_high(4, 0);   /* PE0 */
-    bool scl_bus = !gpio_line_high(4, 1);   /* PE1 */
+    /* See hc32f460_rfid_bus_update for the input-mode rationale.  The
+     * firmware switches PE0 to input during read bytes (and leaves a
+     * stale PODR=1 from the prior ACK); without checking PCR direction
+     * the slave would see master clamping SDA low and read garbage. */
+    bool sda_bus = gpio_pin_is_output(4, 0) ? !gpio_line_high(4, 0)
+                                            : true;       /* PE0 */
+    bool scl_bus = gpio_pin_is_output(4, 1) ? !gpio_line_high(4, 1)
+                                            : true;       /* PE1 */
     at24c02_set_sda(i2c_eeprom, sda_bus);
     at24c02_set_scl(i2c_eeprom, scl_bus);
 }
