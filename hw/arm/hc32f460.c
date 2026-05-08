@@ -2381,8 +2381,27 @@ static void hc32f460_world_generate_sample(HC32F460State *s)
 
     /* CP pilot voltage → ADC2 DR6.
      * Firmware calibration: output_mV = raw * 7.14 - 15000.
-     * Inverse: raw = (cp_mV + 15000) / 7.14 */
-    uint16_t cp_raw = (uint16_t)((w->cp_voltage * 1000.0 + 15000.0) / 7.14);
+     * Inverse: raw = (cp_mV + 15000) / 7.14
+     *
+     * Real CP signal is a 1 kHz ±12 V square wave — modulated to ±9 V
+     * (state B) or ±6 V (state C) on the positive half, but always
+     * −12 V on the negative half.  The firmware's ADC2 EOC ISR
+     * (0x13270) routes alternate samples to two RAM slots based on
+     * toggle 0x1FFF80CC, set by the Timer6-PWM rising/falling
+     * callbacks: slot 0 (g_adc2_raw) is read by the cp_task_handler
+     * short-detector and expects ≈ −12 V; slot 1 (_DAT_1fff8296) is
+     * read by the state decoder and expects +V_cp.
+     *
+     * If we feed both slots the same DC value (the world's cp_voltage)
+     * the state decoder works but the short-detector accumulates 300
+     * "wrong polarity" samples and trips ERROR 15.  Read the toggle
+     * and produce the matching half-wave so both slots see correct
+     * values. */
+    uint8_t cp_pwm_phase = 0;
+    address_space_read(&address_space_memory, 0x1FFF80CC,
+                       MEMTXATTRS_UNSPECIFIED, &cp_pwm_phase, 1);
+    double cp_v = (cp_pwm_phase == 0) ? -12.0 : w->cp_voltage;
+    uint16_t cp_raw = (uint16_t)((cp_v * 1000.0 + 15000.0) / 7.14);
 
     /* Write to ADC1 DR registers (16-bit, little-endian at offset 0x50) */
     memcpy(&adc1[ADC_DR_OFFSET + 0 * 2], &dc0, 2);      /* DR0: unused */
