@@ -732,79 +732,6 @@ static struct {
     int      expected;     /* total expected bytes for the frame, or -1 if unknown */
 } dwin_log;
 
-/* On-screen 4-line status/error text panel rendered at VPs 0x2500..0x2800
- * by modbus_send_error_flags @ 0x1dc7c.  Each line is 24 bytes of ASCII.
- * The firmware emits these as a tight burst (0x2500 → 0x2800) every
- * ~20 ms while error_flags_get() is non-zero, so we cache the lines and
- * pretty-print the panel only when content changes — otherwise the
- * frame logger floods stderr.  Per-frame summaries for these four VPs
- * are suppressed in favour of the boxed render below. */
-#define DWIN_PANEL_LINES 4
-#define DWIN_PANEL_COLS  24
-static struct {
-    uint8_t lines[DWIN_PANEL_LINES][DWIN_PANEL_COLS];
-    bool    seen_any;       /* at least one line received since boot */
-    bool    dirty;          /* current burst has changed content vs. last render */
-} dwin_panel;
-
-static int dwin_panel_line_for_vp(uint16_t vp)
-{
-    if (vp == 0x2500) return 0;
-    if (vp == 0x2600) return 1;
-    if (vp == 0x2700) return 2;
-    if (vp == 0x2800) return 3;
-    return -1;
-}
-
-static void dwin_panel_buffer(int line, const uint8_t *data, int data_len)
-{
-    int n = data_len < DWIN_PANEL_COLS ? data_len : DWIN_PANEL_COLS;
-    if (memcmp(dwin_panel.lines[line], data, n) != 0 ||
-        (n < DWIN_PANEL_COLS &&
-         memcmp(dwin_panel.lines[line] + n,
-                (uint8_t[DWIN_PANEL_COLS]){0}, DWIN_PANEL_COLS - n) != 0)) {
-        memcpy(dwin_panel.lines[line], data, n);
-        if (n < DWIN_PANEL_COLS) {
-            memset(dwin_panel.lines[line] + n, 0, DWIN_PANEL_COLS - n);
-        }
-        dwin_panel.dirty = true;
-    }
-    dwin_panel.seen_any = true;
-}
-
-static void dwin_panel_render(int64_t now_ns)
-{
-    if (!dwin_panel.dirty) {
-        return;
-    }
-    dwin_panel.dirty = false;
-
-    fprintf(stderr,
-            "[DWIN screen t=%lld.%03llds] error/status panel @ VP 0x2500-0x2800:\n",
-            (long long)(now_ns / 1000000000),
-            (long long)((now_ns / 1000000) % 1000));
-    fprintf(stderr,
-            "  +--------------------------+\n");
-    for (int i = 0; i < DWIN_PANEL_LINES; i++) {
-        fprintf(stderr, "  | ");
-        for (int j = 0; j < DWIN_PANEL_COLS; j++) {
-            uint8_t b = dwin_panel.lines[i][j];
-            char c;
-            if (b == 0 || b == '\r' || b == '\n') {
-                c = ' ';
-            } else if (b < 0x20 || b >= 0x7F) {
-                c = '.';
-            } else {
-                c = (char)b;
-            }
-            fprintf(stderr, "%c", c);
-        }
-        fprintf(stderr, " |\n");
-    }
-    fprintf(stderr,
-            "  +--------------------------+\n");
-}
-
 static void dwin_log_dump_frame(int64_t now_ns)
 {
     int len = dwin_log.expected;
@@ -814,23 +741,6 @@ static void dwin_log_dump_frame(int64_t now_ns)
     }
     uint16_t vp = ((uint16_t)dwin_log.buf[4] << 8) | dwin_log.buf[5];
     int data_len = len - 8;       /* total - (5A A5 LEN 82 R R) - CRC(2) */
-
-    /* The 4 VPs 0x2500/0x2600/0x2700/0x2800 form the on-screen 4-line
-     * error-text panel; buffer them and render the panel as a box on
-     * the last line of the burst (0x2800).  Suppress the per-frame
-     * summary line for these — they spam at ~50 Hz when an error is
-     * active. */
-    int panel_line = dwin_panel_line_for_vp(vp);
-    if (panel_line >= 0) {
-        if (data_len > 0) {
-            dwin_panel_buffer(panel_line, &dwin_log.buf[6], data_len);
-        }
-        if (vp == 0x2800) {
-            dwin_panel_render(now_ns);
-        }
-        return;
-    }
-
     fprintf(stderr, "[DWIN tx t=%lld.%03llds] VP=0x%04X data=",
             (long long)(now_ns / 1000000000),
             (long long)((now_ns / 1000000) % 1000), vp);
