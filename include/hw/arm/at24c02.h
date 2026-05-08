@@ -94,4 +94,21 @@ bool at24c02_get_sda(AT24C02State *s);
  */
 void at24c02_flush(AT24C02State *s);
 
+/**
+ * Read @len bytes from offset @offset of the EEPROM image into @out.
+ * Bypasses the I²C state machine — for HMP/inspection use.
+ * Returns 0 on success, -1 if the range is out of bounds.
+ */
+int at24c02_read_bytes(const AT24C02State *s, unsigned offset,
+                       void *out, size_t len);
+
+/**
+ * Write @len bytes from @in into offset @offset of the EEPROM image,
+ * then flush to the backing file.  Bypasses the I²C state machine —
+ * for HMP/test injection use.
+ * Returns 0 on success, -1 if the range is out of bounds.
+ */
+int at24c02_write_bytes(AT24C02State *s, unsigned offset,
+                        const void *in, size_t len);
+
 #endif /* HW_ARM_AT24C02_H */

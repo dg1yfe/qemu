@@ -49,6 +49,27 @@ void at24c02_flush(AT24C02State *s)
     }
 }
 
+int at24c02_read_bytes(const AT24C02State *s, unsigned offset,
+                       void *out, size_t len)
+{
+    if (offset + len > AT24C02_SIZE) {
+        return -1;
+    }
+    memcpy(out, s->data + offset, len);
+    return 0;
+}
+
+int at24c02_write_bytes(AT24C02State *s, unsigned offset,
+                        const void *in, size_t len)
+{
+    if (offset + len > AT24C02_SIZE) {
+        return -1;
+    }
+    memcpy(s->data + offset, in, len);
+    at24c02_flush(s);
+    return 0;
+}
+
 /* ── Commit page write buffer to EEPROM data array ─────────────── */
 
 static void at24c02_commit_page(AT24C02State *s)
