@@ -22,7 +22,12 @@
 #include <stdint.h>
 
 #define AT24C02_SIZE  256   /* 2Kbit = 256 bytes */
-#define AT24C02_PAGE  8     /* 8-byte page write */
+/* The wallbox uses 16-byte page writes (eeprom_write @ 0x1541c chunks at
+ * 0x10 byte boundaries), which means the populated chip is an
+ * AT24C04 / 08 / 16 variant — a strict AT24C02 has 8-byte pages and the
+ * firmware's 16-byte writes would wrap.  We only need 96 of the 256
+ * bytes so capacity isn't a concern; just match the page width. */
+#define AT24C02_PAGE  16    /* 16-byte page write (AT24C04+ family) */
 
 /* I2C bus states for the EEPROM slave state machine */
 typedef enum {
