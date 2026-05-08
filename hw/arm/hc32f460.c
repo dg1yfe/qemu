@@ -301,10 +301,11 @@ static struct {
     { 0xFFFF, 0 },  /* Port F */
 };
 
-/* MFRC522 attached on the bit-banged GPIO I²C bus (forward decl —
- * the attach function and bus-update helper are defined further down,
- * but `hc32f460_gpio_read` needs visibility for the open-drain merge). */
+/* Bus-attached I²C slaves.  Both pointers are declared here (above
+ * any HMP code that needs them) and assigned by the public attach
+ * functions defined further down. */
 static MFRC522State *i2c_rfid;
+static AT24C02State *i2c_eeprom;
 static inline bool gpio_line_high(int port, int bit);
 
 static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
@@ -1679,6 +1680,60 @@ static void hc32f460_world_init(WorldModelState *w)
     w->rotary_role_slave   = false;
 }
 
+/* ── HMP helpers ─────────────────────────────────────────────────── */
+
+/* Parse a `world rfid` UID argument into a 10-byte buffer.  Accepts
+ * either bare ASCII (truncated/padded with NUL to 10 chars) or the
+ * `hex:DEADBEEF…` form for raw bytes (1..20 hex chars, even count).
+ * Returns 0 on success, -1 on syntactic error. */
+static int parse_rfid_uid(const char *text, uint8_t out[10])
+{
+    memset(out, 0, 10);
+    if (!text || !*text) {
+        return -1;
+    }
+    if (strncmp(text, "hex:", 4) == 0) {
+        const char *hex = text + 4;
+        size_t hex_len = strlen(hex);
+        if (hex_len == 0 || hex_len > 20 || (hex_len & 1)) {
+            return -1;
+        }
+        for (size_t i = 0; i < hex_len; i += 2) {
+            char buf[3] = { hex[i], hex[i + 1], 0 };
+            char *endp;
+            long b = strtol(buf, &endp, 16);
+            if (*endp != '\0' || b < 0 || b > 0xFF) {
+                return -1;
+            }
+            out[i / 2] = (uint8_t)b;
+        }
+    } else {
+        size_t n = strlen(text);
+        if (n > 10) n = 10;
+        memcpy(out, text, n);
+    }
+    return 0;
+}
+
+/* Recompute the byte-sum checksum stored at EEPROM offset 0x2E (over
+ * bytes 0x00..0x2D) and the same for the redundant mirror copy at
+ * 0x5E (over 0x30..0x5D).  Called after any direct write to the
+ * EEPROM image so the firmware's config_load_from_flash validation
+ * accepts the changes. */
+static void eeprom_refresh_checksums(AT24C02State *eep)
+{
+    uint8_t buf[0x60];
+    if (at24c02_read_bytes(eep, 0x00, buf, sizeof(buf)) < 0) {
+        return;
+    }
+    uint8_t sum_primary = 0;
+    for (int i = 0; i < 0x2E; i++) sum_primary += buf[i];
+    uint8_t sum_mirror = 0;
+    for (int i = 0x30; i < 0x5E; i++) sum_mirror += buf[i];
+    at24c02_write_bytes(eep, 0x2E, &sum_primary, 1);
+    at24c02_write_bytes(eep, 0x5E, &sum_mirror, 1);
+}
+
 /**
  * hmp_world — HMP command to control the world model at runtime.
  *
@@ -1694,8 +1749,15 @@ static void hc32f460_world_init(WorldModelState *w)
  *   world rfid present <ascii|hex:HEX>  — make a card visible to the
  *                                         emulated MFRC522 reader
  *   world rfid remove                   — take the card off the reader
- *   world rfid status                   — show g_rfid_auth_result and
- *                                         currently-presented card
+ *   world rfid enroll <ascii|hex:HEX>   — host-side shortcut: write UID
+ *                                         to RAM 0x2000C10C + EEPROM
+ *                                         (bypasses firmware enrolment UI)
+ *   world rfid status                   — show g_rfid_auth_result, presented
+ *                                         card, accepted cards (factory +
+ *                                         enrolled), and auth-required flag
+ *   world eeprom show                   — pretty-print the AT24C02 image
+ *                                         (header, config bytes, enrolled
+ *                                         UID, checksum, mirror)
  *   world cover on|off|status           — drive PE2 (cover detect switch 38)
  *   world button press|release|trigger|status
  *                                       — drive PE3 (button 37, update /
@@ -1725,7 +1787,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|cover|button|rotary|peek|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|rotary|peek|show\n");
         return;
     }
 
@@ -1808,35 +1870,11 @@ void hmp_world(Monitor *mon, const QDict *qdict)
 
         if (strcmp(which, "present") == 0) {
             uint8_t block4[10] = {0};
-            if (extra[0] == '\0') {
-                monitor_printf(mon, "Usage: world rfid present <id> | "
+            if (extra[0] == '\0' ||
+                parse_rfid_uid(extra, block4) < 0) {
+                monitor_printf(mon, "Usage: world rfid present <ascii> | "
                                     "hex:HEX\n");
                 return;
-            }
-            if (strncmp(extra, "hex:", 4) == 0) {
-                const char *hex = extra + 4;
-                size_t hex_len = strlen(hex);
-                if (hex_len > 20 || (hex_len & 1)) {
-                    monitor_printf(mon, "RFID: hex must be 1..20 hex chars "
-                                        "(even count)\n");
-                    return;
-                }
-                for (size_t i = 0; i < hex_len; i += 2) {
-                    char buf[3] = { hex[i], hex[i + 1], 0 };
-                    char *endp;
-                    long b = strtol(buf, &endp, 16);
-                    if (*endp != '\0' || b < 0 || b > 0xFF) {
-                        monitor_printf(mon, "RFID: invalid hex byte '%s'\n",
-                                       buf);
-                        return;
-                    }
-                    block4[i / 2] = (uint8_t)b;
-                }
-            } else {
-                /* ASCII: copy up to 10 bytes, the rest stays NUL */
-                size_t n = strlen(extra);
-                if (n > 10) n = 10;
-                memcpy(block4, extra, n);
             }
             mfrc522_present_card(i2c_rfid, block4);
             monitor_printf(mon, "RFID: card presented (block-4 = ");
@@ -1847,6 +1885,31 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         } else if (strcmp(which, "remove") == 0) {
             mfrc522_remove_card(i2c_rfid);
             monitor_printf(mon, "RFID: card removed\n");
+        } else if (strcmp(which, "enroll") == 0) {
+            /* Host-side shortcut: write a UID directly into the live
+             * RAM mirror at 0x2000C10C *and* the EEPROM slot at
+             * bytes 0x07..0x10 (+ mirror at 0x37..0x40), then refresh
+             * both header checksums.  Bypasses the firmware's
+             * enrolment flow (cover-off → button-37 long-press →
+             * present card) for fast iteration. */
+            uint8_t uid[10] = {0};
+            if (extra[0] == '\0' ||
+                parse_rfid_uid(extra, uid) < 0) {
+                monitor_printf(mon, "Usage: world rfid enroll <ascii> | "
+                                    "hex:HEX\n");
+                return;
+            }
+            address_space_write(&address_space_memory, 0x2000C10C,
+                                MEMTXATTRS_UNSPECIFIED, uid, 10);
+            if (i2c_eeprom) {
+                at24c02_write_bytes(i2c_eeprom, 0x07, uid, 10);
+                at24c02_write_bytes(i2c_eeprom, 0x37, uid, 10);
+                eeprom_refresh_checksums(i2c_eeprom);
+            }
+            monitor_printf(mon, "RFID: enrolled UID = ");
+            for (int i = 0; i < 10; i++) monitor_printf(mon, "%02X", uid[i]);
+            monitor_printf(mon, " (also in EEPROM%s)\n",
+                           i2c_eeprom ? "" : " — NOT (no EEPROM attached)");
         } else if (strcmp(which, "status") == 0) {
             uint8_t flag = 0;
             address_space_read(&address_space_memory, 0x1FFF83AC,
@@ -1874,14 +1937,46 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             } else {
                 monitor_printf(mon, "Card present: no\n");
             }
+
+            /* Two UIDs the firmware accepts when it runs the auth flow. */
+            uint8_t enrolled[10] = {0};
+            address_space_read(&address_space_memory, 0x2000C10C,
+                               MEMTXATTRS_UNSPECIFIED, enrolled, 10);
+            monitor_printf(mon,
+                "\nAccepted cards (firmware compares block-4 to these):\n"
+                "  factory (hard-coded): 30313233343536373839 (ASCII '0123456789')\n"
+                "  enrolled (RAM 0x2000C10C from EEPROM 0x07..0x10):\n"
+                "    ");
+            for (int i = 0; i < 10; i++) monitor_printf(mon, "%02X", enrolled[i]);
+            monitor_printf(mon, " (ASCII '");
+            for (int i = 0; i < 10; i++) {
+                char c = (char)enrolled[i];
+                monitor_printf(mon, "%c",
+                               (c >= 0x20 && c < 0x7F) ? c : '.');
+            }
+            monitor_printf(mon, "')\n");
+
+            uint8_t auth_enabled = 0;
+            address_space_read(&address_space_memory, 0x1FFF81C4,
+                               MEMTXATTRS_UNSPECIFIED, &auth_enabled, 1);
+            monitor_printf(mon,
+                "\nAuth policy:\n"
+                "  g_rfid_auth_enabled @ 0x1FFF81C4 = %u\n"
+                "    (only gates resume-after-power-loss path; primary\n"
+                "     auth always runs rfid_authenticate when CP=C)\n",
+                auth_enabled);
         } else {
             monitor_printf(mon,
-                "Usage: world rfid <present|remove|status> [<id>]\n"
-                "  present <ascii>     — present card with up to 10 ASCII chars as block-4\n"
-                "                        (e.g. `world rfid present 0123456789` for the factory card)\n"
-                "  present hex:HEX     — present card with up to 10 binary block-4 bytes\n"
-                "  remove              — take the card off the reader\n"
-                "  status              — show g_rfid_auth_result and currently-presented card\n");
+                "Usage: world rfid <present|remove|enroll|status> [<id>]\n"
+                "  present <ascii|hex:HEX>  — present card to the reader\n"
+                "                             (e.g. `world rfid present 0123456789`)\n"
+                "  remove                    — take the card off the reader\n"
+                "  enroll  <ascii|hex:HEX>  — host-side shortcut: write UID\n"
+                "                             directly to RAM 0x2000C10C and\n"
+                "                             EEPROM 0x07..0x10 (+ mirror)\n"
+                "  status                    — show auth result, presented card,\n"
+                "                             accepted cards (factory + enrolled),\n"
+                "                             and the g_rfid_auth_enabled flag\n");
         }
     } else if (strncmp(cmd, "cover", 5) == 0) {
         /* Cover detect switch 38 on PE2 (port E, bit 2).
@@ -2137,6 +2232,70 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         monitor_printf(mon, "  charge step sw2  = %u\n", charge_step);
         monitor_printf(mon, "  smartmeter addr  = %u\n", smartmeter_addr);
         monitor_printf(mon, "  max charge A     = %u\n", max_current);
+    } else if (strncmp(cmd, "eeprom", 6) == 0) {
+        /* Decoded dump of the AT24C02 image that backs the firmware's
+         * persistent config (96 used bytes of 256, two-copy redundant
+         * layout — see config_load_from_flash @ 0x1e64c). */
+        if (!i2c_eeprom) {
+            monitor_printf(mon, "EEPROM: device not attached\n");
+            return;
+        }
+        const char *args = cmd + 6;
+        while (*args == ' ') args++;
+        if (*args == '\0' || strcmp(args, "show") == 0) {
+            uint8_t eep[0x60];
+            if (at24c02_read_bytes(i2c_eeprom, 0x00, eep, sizeof(eep)) < 0) {
+                monitor_printf(mon, "EEPROM: read failed\n");
+                return;
+            }
+            uint8_t computed_primary = 0;
+            for (int i = 0; i < 0x2E; i++) computed_primary += eep[i];
+            uint8_t computed_mirror = 0;
+            for (int i = 0x30; i < 0x5E; i++) computed_mirror += eep[i];
+            int mirror_diffs = 0;
+            for (int i = 0; i < 0x2E; i++) {
+                if (eep[i] != eep[0x30 + i]) mirror_diffs++;
+            }
+
+            monitor_printf(mon, "AT24C02 EEPROM image (256 B, 96 B in use):\n\n");
+            monitor_printf(mon, "Header\n");
+            monitor_printf(mon, "  0x00: 0x%02X  (%s)\n", eep[0x00],
+                           eep[0x00] == 0xAA ? "valid" : "INVALID — expected 0xAA");
+            monitor_printf(mon, "\nConfig\n");
+            monitor_printf(mon, "  0x01 max_charge_current_A           = %u\n",  eep[0x01]);
+            monitor_printf(mon, "  0x02 charge_step_sw2                = %u\n",  eep[0x02]);
+            monitor_printf(mon, "  0x03 smartmeter_addr                = %u\n",  eep[0x03]);
+            monitor_printf(mon, "  0x04 net485_node_id_sw1             = %u\n",  eep[0x04]);
+            monitor_printf(mon, "  0x05 charge_resume_auth_bypass_latch= %u\n",  eep[0x05]);
+            monitor_printf(mon, "  0x06 rfid_auth_enabled              = %u\n",  eep[0x06]);
+            monitor_printf(mon, "\nEnrolled RFID UID (0x07..0x10, 10 B):\n  ");
+            for (int i = 0; i < 10; i++) monitor_printf(mon, "%02X", eep[0x07 + i]);
+            monitor_printf(mon, " (ASCII '");
+            for (int i = 0; i < 10; i++) {
+                char c = (char)eep[0x07 + i];
+                monitor_printf(mon, "%c", (c >= 0x20 && c < 0x7F) ? c : '.');
+            }
+            monitor_printf(mon, "')\n");
+            monitor_printf(mon, "\nReserved (0x11..0x2D, 29 B):\n  ");
+            for (int i = 0x11; i <= 0x2D; i++) monitor_printf(mon, "%02X", eep[i]);
+            monitor_printf(mon, "\n");
+            monitor_printf(mon, "\nChecksum\n");
+            monitor_printf(mon, "  0x2E stored=0x%02X computed=0x%02X (sum of [0x00..0x2D]) → %s\n",
+                           eep[0x2E], computed_primary,
+                           eep[0x2E] == computed_primary ? "OK" : "MISMATCH");
+            monitor_printf(mon, "  0x5E stored=0x%02X computed=0x%02X (sum of [0x30..0x5D]) → %s\n",
+                           eep[0x5E], computed_mirror,
+                           eep[0x5E] == computed_mirror ? "OK" : "MISMATCH");
+            monitor_printf(mon, "\nMirror redundancy: ");
+            if (mirror_diffs == 0) {
+                monitor_printf(mon, "primary [0x00..0x2D] matches mirror [0x30..0x5D]\n");
+            } else {
+                monitor_printf(mon, "%d byte(s) differ between primary and mirror\n",
+                               mirror_diffs);
+            }
+        } else {
+            monitor_printf(mon, "Usage: world eeprom show\n");
+        }
     } else if (strncmp(cmd, "show", 4) == 0) {
         const char *cp_state;
         if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";
@@ -2157,7 +2316,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|cover|button|rotary|peek|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|rotary|peek|show\n");
     }
 }
 
@@ -2551,8 +2710,6 @@ static I2COpaque i2c_opaque[HC32F460_NUM_I2C];
  * The controller drives SCL/SDA to attached slaves.  Currently one
  * EEPROM slave is supported; set via hc32f460_i2c_attach_eeprom().
  */
-
-static AT24C02State *i2c_eeprom = NULL;
 
 void hc32f460_i2c_attach_eeprom(AT24C02State *eeprom);
 void hc32f460_i2c_attach_eeprom(AT24C02State *eeprom)
