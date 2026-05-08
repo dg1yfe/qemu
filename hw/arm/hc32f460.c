@@ -339,6 +339,21 @@ static uint64_t hc32f460_gpio_read(void *opaque, hwaddr offset, unsigned size)
                 pidr &= ~(1u << sda_bit);
             }
         }
+        /* AT24C02 EEPROM on PE0 (SDA) / PE1 (SCL) — bit-banged by
+         * i2c_eeprom_write_byte @ 0x1558c and friends.  Same output-path
+         * inverter as the MFRC522 bus, so the PIDR-side merge mirrors
+         * the open-drain math: bus high when master released (PE0=0)
+         * AND slave released (at24c02_get_sda() == true). */
+        if (port == 4 && i2c_eeprom) {
+            bool master_drives_low = (pidr >> 0) & 1;       /* PE0=1 → bus LOW */
+            bool slave_sda_bus     = at24c02_get_sda(i2c_eeprom);
+            bool bus_high          = !master_drives_low && slave_sda_bus;
+            if (bus_high) {
+                pidr |= 0x0001u;
+            } else {
+                pidr &= ~0x0001u;
+            }
+        }
         return pidr;
     }
     case 0x04: /* PODR */
@@ -408,6 +423,31 @@ static void hc32f460_rfid_bus_update(void)
 
     mfrc522_set_sda(i2c_rfid, sda_bus);
     mfrc522_set_scl(i2c_rfid, scl_bus);
+}
+
+/* Forward GPIO transitions on PE0 (SDA) / PE1 (SCL) to the AT24C02
+ * EEPROM device.  The firmware drives this bus via plain GPIO
+ * bit-banging — i2c_eeprom_write_byte @ 0x1558c uses
+ * gpio_set_pin_high/low(4, 1) for PE0 and (4, 2) for PE1 — so the
+ * board-level HW I²C controller MMIO is never touched (the
+ * i2c_bus_* path that exists further down in this file is dead
+ * code for this device).
+ *
+ * Output-path inverter on both lines (same BJT shape as the MFRC522
+ * bus): firmware drives bit '1' as MCU LOW so the inverter releases
+ * the bus HIGH, and MCU HIGH pulls the bus LOW.  We flip the MCU
+ * level on the way out and on the way back through the PIDR merge
+ * (in hc32f460_gpio_read above) so the AT24C02 sees standard I²C
+ * semantics. */
+static void hc32f460_eeprom_bus_update(void)
+{
+    if (!i2c_eeprom) {
+        return;
+    }
+    bool sda_bus = !gpio_line_high(4, 0);   /* PE0 */
+    bool scl_bus = !gpio_line_high(4, 1);   /* PE1 */
+    at24c02_set_sda(i2c_eeprom, sda_bus);
+    at24c02_set_scl(i2c_eeprom, scl_bus);
 }
 
 /* QEMUTimer used by `world button trigger` to release PE3 after a
@@ -534,6 +574,7 @@ static void hc32f460_gpio_update_feedback(void)
 
     hc32f460_rotary_update();
     hc32f460_rfid_bus_update();
+    hc32f460_eeprom_bus_update();
 }
 
 static void hc32f460_gpio_write(void *opaque, hwaddr offset,
@@ -1715,11 +1756,13 @@ static int parse_rfid_uid(const char *text, uint8_t out[10])
     return 0;
 }
 
-/* Recompute the byte-sum checksum stored at EEPROM offset 0x2E (over
- * bytes 0x00..0x2D) and the same for the redundant mirror copy at
- * 0x5E (over 0x30..0x5D).  Called after any direct write to the
- * EEPROM image so the firmware's config_load_from_flash validation
- * accepts the changes. */
+/* Recompute the byte-sum checksum stored at EEPROM offset 0x2F (over
+ * bytes 0x00..0x2E) and the same for the redundant mirror copy at
+ * 0x5F (over 0x30..0x5E).  Layout per config_save_to_eeprom @
+ * 0x1e844: 48-byte block where slot [0x2F] is the byte-sum checksum
+ * over [0x00..0x2E].  Called after any direct write to the EEPROM
+ * image so the firmware's config_load_from_flash validation accepts
+ * the changes. */
 static void eeprom_refresh_checksums(AT24C02State *eep)
 {
     uint8_t buf[0x60];
@@ -1727,11 +1770,11 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
         return;
     }
     uint8_t sum_primary = 0;
-    for (int i = 0; i < 0x2E; i++) sum_primary += buf[i];
+    for (int i = 0; i < 0x2F; i++) sum_primary += buf[i];
     uint8_t sum_mirror = 0;
-    for (int i = 0x30; i < 0x5E; i++) sum_mirror += buf[i];
-    at24c02_write_bytes(eep, 0x2E, &sum_primary, 1);
-    at24c02_write_bytes(eep, 0x5E, &sum_mirror, 1);
+    for (int i = 0x30; i < 0x5F; i++) sum_mirror += buf[i];
+    at24c02_write_bytes(eep, 0x2F, &sum_primary, 1);
+    at24c02_write_bytes(eep, 0x5F, &sum_mirror, 1);
 }
 
 /**
@@ -2249,11 +2292,11 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                 return;
             }
             uint8_t computed_primary = 0;
-            for (int i = 0; i < 0x2E; i++) computed_primary += eep[i];
+            for (int i = 0; i < 0x2F; i++) computed_primary += eep[i];
             uint8_t computed_mirror = 0;
-            for (int i = 0x30; i < 0x5E; i++) computed_mirror += eep[i];
+            for (int i = 0x30; i < 0x5F; i++) computed_mirror += eep[i];
             int mirror_diffs = 0;
-            for (int i = 0; i < 0x2E; i++) {
+            for (int i = 0; i < 0x2F; i++) {
                 if (eep[i] != eep[0x30 + i]) mirror_diffs++;
             }
 
@@ -2276,19 +2319,19 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                 monitor_printf(mon, "%c", (c >= 0x20 && c < 0x7F) ? c : '.');
             }
             monitor_printf(mon, "')\n");
-            monitor_printf(mon, "\nReserved (0x11..0x2D, 29 B):\n  ");
-            for (int i = 0x11; i <= 0x2D; i++) monitor_printf(mon, "%02X", eep[i]);
+            monitor_printf(mon, "\nReserved (0x11..0x2E, 30 B):\n  ");
+            for (int i = 0x11; i <= 0x2E; i++) monitor_printf(mon, "%02X", eep[i]);
             monitor_printf(mon, "\n");
             monitor_printf(mon, "\nChecksum\n");
-            monitor_printf(mon, "  0x2E stored=0x%02X computed=0x%02X (sum of [0x00..0x2D]) → %s\n",
-                           eep[0x2E], computed_primary,
-                           eep[0x2E] == computed_primary ? "OK" : "MISMATCH");
-            monitor_printf(mon, "  0x5E stored=0x%02X computed=0x%02X (sum of [0x30..0x5D]) → %s\n",
-                           eep[0x5E], computed_mirror,
-                           eep[0x5E] == computed_mirror ? "OK" : "MISMATCH");
+            monitor_printf(mon, "  0x2F stored=0x%02X computed=0x%02X (sum of [0x00..0x2E]) → %s\n",
+                           eep[0x2F], computed_primary,
+                           eep[0x2F] == computed_primary ? "OK" : "MISMATCH");
+            monitor_printf(mon, "  0x5F stored=0x%02X computed=0x%02X (sum of [0x30..0x5E]) → %s\n",
+                           eep[0x5F], computed_mirror,
+                           eep[0x5F] == computed_mirror ? "OK" : "MISMATCH");
             monitor_printf(mon, "\nMirror redundancy: ");
             if (mirror_diffs == 0) {
-                monitor_printf(mon, "primary [0x00..0x2D] matches mirror [0x30..0x5D]\n");
+                monitor_printf(mon, "primary [0x00..0x2E] matches mirror [0x30..0x5E]\n");
             } else {
                 monitor_printf(mon, "%d byte(s) differ between primary and mirror\n",
                                mirror_diffs);
