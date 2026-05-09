@@ -563,6 +563,7 @@ config USWB11A2
     depends on TCG && ARM
     select ARM_V7M
     select UNIMP
+    select USB_DWC2
 
 config MPS2
     bool

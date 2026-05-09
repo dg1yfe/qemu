@@ -16,6 +16,7 @@
 #include "hw/core/clock.h"
 #include "qemu/timer.h"
 #include "chardev/char-fe.h"
+#include "hw/usb/hcd-dwc2.h"
 
 /* ── Memory map ──────────────────────────────────────────────────── */
 #define HC32F460_FLASH_BASE     0x00000000
@@ -57,6 +58,19 @@
 
 #define HC32F460_PWC_CTRL_BASE  0x400543F0      /* FPRC + power config */
 #define HC32F460_PWC_CTRL_SIZE  0x10
+
+/* USBFS host controller (Synopsys DWC2 OTG core).  HC32F460 keeps
+ * the canonical DWC2 register layout, so QEMU's hw/usb/hcd-dwc2.c
+ * model is a drop-in fit.  The system-control block at 0x40055400
+ * (host/device mode select) is a separate small region; we stub it
+ * since the firmware always runs the controller in host mode. */
+#define HC32F460_USBFS_BASE      0x400C0000
+#define HC32F460_USBFS_SIZE      0x11000      /* DWC2 MMIO size */
+#define HC32F460_USBFS_SYS_BASE  0x40055400
+#define HC32F460_USBFS_SYS_SIZE  0x400
+#define HC32F460_USBFS_IRQ       1            /* NVIC INT001_IRQn —
+                                               * INT_SRC_USBFS_GLB (event 275)
+                                               * is muxed here by main.c */
 
 #define HC32F460_TMR6_1_BASE    0x40018000
 #define HC32F460_TMR6_2_BASE    0x40018400
@@ -264,6 +278,10 @@ struct HC32F460State {
 
     /* I2C register backing store (3 units × 0x40 bytes) */
     uint8_t i2c_regs[HC32F460_NUM_I2C][HC32F460_I2C_SIZE];
+
+    /* USBFS host controller (Synopsys DWC2 OTG, host mode only) */
+    DWC2State    usbfs;
+    MemoryRegion usbfs_sys;     /* USBFS_SYCTLREG @ 0x40055400 stub */
 
     /* Timer6 (3 units) */
     MemoryRegion tmr6[HC32F460_NUM_TMR6];

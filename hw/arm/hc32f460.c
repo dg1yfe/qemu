@@ -3244,6 +3244,13 @@ static void hc32f460_soc_init(Object *obj)
 
     object_initialize_child(obj, "armv7m", &s->armv7m, TYPE_ARMV7M);
 
+    /* USBFS host controller — Synopsys DWC2 OTG core.  Wired up below
+     * in soc_realize.  The DMA bus is the system memory (the controller
+     * sees the same address space as the CPU). */
+    object_initialize_child(obj, "usbfs", &s->usbfs, TYPE_DWC2_USB);
+    object_property_add_const_link(OBJECT(&s->usbfs), "dma-mr",
+                                   OBJECT(get_system_memory()));
+
     s->sysclk = qdev_init_clock_in(DEVICE(obj), "sysclk", NULL, NULL, 0);
     s->refclk = qdev_init_clock_in(DEVICE(obj), "refclk", NULL, NULL, 0);
 
@@ -3522,6 +3529,43 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
             memory_region_add_subregion(sys_mem, i2c_bases[i], &s->i2c[i]);
         }
     }
+
+    /* ── USBFS (Synopsys DWC2 OTG host) ──────────────────────────
+     *
+     * HC32F460 USBFS is register-compatible with DWC2; QEMU's stock
+     * hcd-dwc2.c handles the controller end and exposes a USB bus
+     * "usbfs.0" that stock devices like usb-storage can attach to.
+     *
+     * Without this device the firmware's bootloader_task_handler
+     * polls the unmodeled USBFS MMIO every 5 ms and ends up writing a
+     * non-zero garbage value (observed: 0xC0) to _g_usb_connection_state.
+     * That mis-routes button-37 short-press in service mode into
+     * appstate_firmware_update_trigger (state 0xD), whose
+     * nvic_reset_with_magic_erase has an infinite no-yield loop that
+     * starves all lower-priority tasks (including DWIN's broadcast
+     * task — symptom: USART4 frame counter freezes).  With DWC2
+     * properly modeling "no device" (HPRT bit 0 = 0), the USB state
+     * machine reports 0 and the service path correctly reaches
+     * appstate_rfid_auth_toggle.  Attach a usb-storage stick via
+     * `-drive file=stick.img,if=none,id=stick -device
+     * usb-storage,bus=usb-bus.0,drive=stick` to drive the actual
+     * firmware-update path.
+     */
+    sysbus_realize(SYS_BUS_DEVICE(&s->usbfs), &error_fatal);
+    memory_region_add_subregion(sys_mem, HC32F460_USBFS_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->usbfs), 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->usbfs), 0,
+                       s->nvic_irq[HC32F460_USBFS_IRQ]);
+
+    /* USBFS system-control register block (0x40055400 + 0x400) — only
+     * carries the host/device mode select and a few PHY trim bits.
+     * The firmware always picks host mode; reuse the EFM-style read-0
+     * / write-noop ops for a quiet stub that doesn't spam LOG_UNIMP. */
+    memory_region_init_io(&s->usbfs_sys, OBJECT(dev), &hc32f460_efm_ops,
+                          s, "hc32f460.usbfs_sys",
+                          HC32F460_USBFS_SYS_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_USBFS_SYS_BASE,
+                                &s->usbfs_sys);
 
     /* ── Catch-all for unmodeled peripheral space ────────────── */
     create_unimplemented_device("hc32f460.periph",
