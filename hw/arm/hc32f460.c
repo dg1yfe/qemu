@@ -19,6 +19,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-clock.h"
 #include "system/address-spaces.h"
+#include "system/runstate.h"
 #include "system/system.h"
 #include "monitor/monitor.h"
 #include "monitor/hmp.h"
@@ -293,6 +294,9 @@ static struct {
     uint16_t podr;
     uint16_t poer;
 } gpio_ports[GPIO_NUM_PORTS] = {
+    /* Keep these defaults in sync with gpio_port_defaults[] further
+     * down — the SoC reset handler restores from that table when
+     * `world reset` cold-restarts the wallbox. */
     { 0xFFFF, 0 },  /* Port A */
     { 0xFFFF, 0 },  /* Port B */
     { 0xDFFF, 0 },  /* Port C */
@@ -1870,6 +1874,9 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                         RFID enrolment).  trigger = brief
  *                                         100 ms press then auto-release.
  *   world show                          — display current world state
+ *   world reset                         — cold-restart the wallbox SoC
+ *                                         (equivalent to power-cycling;
+ *                                         world model state is preserved)
  *   world rotary <name> <value>         — set a rotary config switch:
  *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
  *      current-max <0..4>  CH3 max-charge-current step
@@ -1893,7 +1900,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|rotary|peek|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|rotary|peek|show|reset\n");
         return;
     }
 
@@ -2402,6 +2409,16 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         } else {
             monitor_printf(mon, "Usage: world eeprom show\n");
         }
+    } else if (strcmp(cmd, "reset") == 0) {
+        /* Cold restart of the wallbox SoC.  Equivalent to power-cycling
+         * the board: ARM core resets via NVIC, all device models re-run
+         * their reset handlers, FreeRTOS restarts from the firmware's
+         * Reset_Handler, and the AT24C02 backing file is reloaded.
+         * The world model state (voltages, RFID, rotary, etc.) is
+         * preserved across the reset because it lives in the SoC
+         * device, which doesn't reset its world struct. */
+        monitor_printf(mon, "Cold-resetting wallbox...\n");
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
     } else if (strncmp(cmd, "show", 4) == 0) {
         const char *cp_state;
         if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";
@@ -2422,7 +2439,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|rotary|peek|show\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|rotary|peek|show|reset\n");
     }
 }
 
@@ -3127,6 +3144,20 @@ static const char *tmra_names[HC32F460_NUM_TMRA] = {
     "hc32f460.tmra_6",
 };
 
+/* Default values for static GPIO state — kept here so both instance_init
+ * and the cold-reset handler restore the same baseline. */
+static const struct {
+    uint16_t podr;
+    uint16_t poer;
+} gpio_port_defaults[GPIO_NUM_PORTS] = {
+    { 0xFFFF, 0 },  /* Port A */
+    { 0xFFFF, 0 },  /* Port B */
+    { 0xDFFF, 0 },  /* Port C */
+    { 0xF9FF, 0 },  /* Port D */
+    { 0xFFBF, 0 },  /* Port E */
+    { 0xFFFF, 0 },  /* Port F */
+};
+
 static void hc32f460_soc_init(Object *obj)
 {
     HC32F460State *s = HC32F460_SOC(obj);
@@ -3146,6 +3177,62 @@ static void hc32f460_soc_init(Object *obj)
 
     /* World model: idle scenario (1-phase 230V, PE intact, no vehicle) */
     hc32f460_world_init(&s->world);
+}
+
+/* Cold reset handler — fired by qemu_system_reset_request() (used by
+ * `world reset`).  Re-initializes peripheral backing stores and the
+ * world's transient sample-pipeline state so the firmware reboots into
+ * a clean GPIO/PCR/timing baseline.
+ *
+ * User-configurable world fields (v_rms_*, i_rms, cp_voltage, pe_intact,
+ * RFID, rotary positions) are preserved deliberately — the operator
+ * wants their simulated environment to survive across resets, just like
+ * the physical world does for a real wallbox.
+ *
+ * Without this, after a reset the gpio_ports[] / gpio_cfg_regs[] static
+ * state retains pre-reset values (e.g. PD8 still LOW from a charging
+ * session, PCR still flagging PE0 as output), and the world's phase
+ * accumulator keeps advancing across the reboot.  The first effects
+ * the firmware sees are stale relay-feedback mirrors and an off-cycle
+ * ZC, which manifest as ERROR 14 (CP voltage incorrect) and ERROR 17
+ * (loss of phase) during the early `phase_detect_and_init` window. */
+static void hc32f460_soc_reset(DeviceState *dev)
+{
+    HC32F460State *s = HC32F460_SOC(dev);
+
+    /* Module-scope GPIO state — outputs back to pull-up/external
+     * defaults, output-enable cleared. */
+    for (int i = 0; i < GPIO_NUM_PORTS; i++) {
+        gpio_ports[i].podr = gpio_port_defaults[i].podr;
+        gpio_ports[i].poer = gpio_port_defaults[i].poer;
+    }
+
+    /* Per-pin PCR backing store — all bits cleared so every pin
+     * starts as input (matches HC32F460 reset defaults).  The firmware
+     * configures each pin via gpio_configure_pin @ 0x16bac before
+     * driving it. */
+    memset(s->gpio_cfg_regs, 0, sizeof(s->gpio_cfg_regs));
+
+    /* INTC SEL — back to "unassigned" (no IRQ source mapped). */
+    for (int i = 0; i < 128; i++) {
+        s->intc_sel[i] = 0x1FF;
+    }
+
+    /* CMU "ready" status bits stay set after reset. */
+    memset(s->cmu_regs, 0xFF, sizeof(s->cmu_regs));
+
+    /* Reapply the role strap (PF2) from the world's rotary setting,
+     * since we just clobbered Port F's PODR. */
+    hc32f460_rotary_apply_role();
+    hc32f460_rotary_update();
+
+    /* World pipeline state — phase accumulator and ZC tracker reset to
+     * boot-clean values so the firmware sees a fresh first cycle.
+     * User-set v/i/cp/rfid/rotary fields are intentionally untouched. */
+    s->world.phase            = 0.0;
+    s->world.prev_v_l1_raw    = WORLD_ADC_MIDPOINT;
+    s->world.zc_sample_count  = 0;
+    s->world.zc_capture_value = 0;
 }
 
 static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
@@ -3365,6 +3452,7 @@ static void hc32f460_soc_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     dc->realize = hc32f460_soc_realize;
+    device_class_set_legacy_reset(dc, hc32f460_soc_reset);
 }
 
 static const TypeInfo hc32f460_soc_info = {
