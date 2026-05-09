@@ -44,23 +44,29 @@ DECLARE_INSTANCE_CHECKER(USWB11A2MachineState, USWB11A2_MACHINE,
 
 /* ── Firmware function stubs ─────────────────────────────────────
  *
- * These firmware functions access hardware that isn't modeled (USB host
- * controller, MFRC522 RFID reader).  We patch them with BX LR (0x4770)
- * so they return immediately.
- *
- * We load the firmware directly into flash RAM (bypassing the ROM blob
+ * Firmware functions that access hardware we never modelled used to be
+ * patched here with BX LR (0x4770) so they return immediately.  We load
+ * the firmware directly into flash RAM (bypassing the ROM blob
  * mechanism) and patch it in-place.  This avoids rom_reset overwriting
  * our patches on every system reset.
+ *
+ * Both formerly-stubbed peripherals (MFRC522 RFID and USBFS host) now
+ * have real device models attached via the SoC, so the stub list is
+ * empty.  Stubbing usb_get_connection_state was actively harmful: with
+ * the entry rewritten to `bx lr` the function never executed its
+ * `mov r1, r0; ldr r0, [r1, #0x62c]` body, so r0 was returned unchanged
+ * (= the USB struct base 0x1FFF83C0) instead of the connection-state
+ * field.  bootloader_task_handler then mirrored 0x1FFF83C0 (non-zero)
+ * into _g_usb_connection_state, and appstate_service_action_menu's
+ * `cbz` test routed every button-37 short press in service mode into
+ * appstate_firmware_update_trigger — the busy-loop that starves DWIN.
  */
 static const uint32_t stub_addresses[] = {
-    0x00023162,  /* usb_host_state_machine */
-    0x00020D30,  /* usb_get_connection_state */
-    0x00022D30,  /* usb_msc_reset */
-    0x00020D38,  /* usb_host_controller_init */
-    0x000228E4,  /* usbh_isr_handler */
-    /* mfrc522_init at 0x00017870 used to be stubbed; it now runs against
-     * the emulated MFRC522 attached via hc32f460_i2c_attach_rfid(). */
+    /* No stubs — MFRC522 attached via hc32f460_i2c_attach_rfid(),
+     * USBFS attached via the DWC2 model in hc32f460_soc_realize. */
+    0
 };
+#define STUB_ADDRESSES_USED 0   /* set to ARRAY_SIZE(stub_addresses) when re-adding stubs */
 
 static void uswb11a2_cpu_reset(void *opaque)
 {
@@ -236,7 +242,7 @@ static void uswb11a2_init(MachineState *machine)
         g_free(buf);
 
         /* Patch function stubs: write BX LR (Thumb: 0x4770) */
-        for (size_t i = 0; i < ARRAY_SIZE(stub_addresses); i++) {
+        for (size_t i = 0; i < STUB_ADDRESSES_USED; i++) {
             uint32_t addr = stub_addresses[i] & ~1;
             if (addr + 2 <= HC32F460_FLASH_SIZE) {
                 uint8_t *p = (uint8_t *)flash_ptr + addr;
