@@ -608,6 +608,13 @@ static void hc32f460_rotary_update(void)
  * - PC13 (RCD test drive) → PE6 (RCD trip feedback): PE6 follows PC13
  *   with ~200ms real-world delay, but we model it as instantaneous since
  *   the firmware already polls with vTaskDelay(5) in the test loop.
+ * - PD8 (4P contactor drive, low=energise) → PD9 (aux contact mirror):
+ *   when relay coil is energised the NC mirror opens and the pull-up
+ *   pulls PD9 high; de-energised it's grounded LOW.  Without this link
+ *   relay_contact_monitor @ 0x149bc raises ERROR 10 (bit 0x200) ~5 s
+ *   into a charge because PD9 reads LOW while phase_l3_active=1 and
+ *   g_relay1_monitor_en=1 (set by cp_set_phase_config for every
+ *   charging phase config — 1ph/3ph/mixed, master and slave).
  * - Rotary switch BCD MUX: data pins follow the selected switch.
  * - MFRC522 RFID bit-banged I²C: GPIO transitions on PD11/PD10/PD12/PA9
  *   are forwarded to the attached MFRC522 device.
@@ -619,6 +626,13 @@ static void hc32f460_gpio_update_feedback(void)
         gpio_ports[4].podr |= 0x0040;   /* PE6 high (RCD tripped) */
     } else {
         gpio_ports[4].podr &= ~0x0040;  /* PE6 low  (RCD reset) */
+    }
+
+    /* PD8 → PD9 (inverted): relay coil drive vs. aux contact feedback. */
+    if (gpio_ports[3].podr & 0x0100) {
+        gpio_ports[3].podr &= ~0x0200u;     /* PD8 high → relay off → PD9 low */
+    } else {
+        gpio_ports[3].podr |= 0x0200u;      /* PD8 low  → relay on  → PD9 high */
     }
 
     hc32f460_rotary_update();
@@ -2462,10 +2476,18 @@ static void hc32f460_world_generate_sample(HC32F460State *s)
     uint16_t v_l2 = (uint16_t)world_voltage_raw(w->v_rms_l2, w->phase, WORLD_PHASE_L2);
     uint16_t v_l3 = (uint16_t)world_voltage_raw(w->v_rms_l3, w->phase, WORLD_PHASE_L3);
 
-    /* Current: only flows when relay energized + charging — for idle, always 0 */
-    uint16_t i_l1 = (uint16_t)world_current_raw(w->i_rms, w->phase, WORLD_PHASE_L1);
-    uint16_t i_l2 = (uint16_t)world_current_raw(w->i_rms, w->phase, WORLD_PHASE_L2);
-    uint16_t i_l3 = (uint16_t)world_current_raw(w->i_rms, w->phase, WORLD_PHASE_L3);
+    /* Current: ANDed with the 4P contactor state.  PD8 LOW = main
+     * contactor energised (closed); PD8 HIGH = open.  When the contactor
+     * is open the supply path is physically broken, so no current flows
+     * regardless of what the EV or the world model wishes for.  This
+     * mirrors real hardware and prevents the firmware from seeing
+     * phantom current immediately after a relay drop / before
+     * `relay_enable_charging` actually closes the contacts. */
+    bool relay_closed = !((gpio_ports[3].podr >> 8) & 1);
+    double i_eff = relay_closed ? w->i_rms : 0.0;
+    uint16_t i_l1 = (uint16_t)world_current_raw(i_eff, w->phase, WORLD_PHASE_L1);
+    uint16_t i_l2 = (uint16_t)world_current_raw(i_eff, w->phase, WORLD_PHASE_L2);
+    uint16_t i_l3 = (uint16_t)world_current_raw(i_eff, w->phase, WORLD_PHASE_L3);
 
     uint16_t pe_raw = w->pe_intact ? WORLD_PE_RAW_INTACT : 0;
     uint16_t temp = WORLD_ADC_MIDPOINT;
