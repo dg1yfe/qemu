@@ -2265,6 +2265,9 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         float    u_l1 = 0, u_l2 = 0, u_l3 = 0;
         float    u_aux1 = 0, u_aux2 = 0, u_aux3 = 0;
         float    i_l1 = 0, i_l2 = 0, i_l3 = 0;
+        float    p_l1 = 0, p_l2 = 0, p_l3 = 0;
+        float    p_l1_cycle = 0, p_l1_bias = 0;
+        float    i_l1_zero_offset = 0;
 
 #define PEEK(addr, var) address_space_read(&address_space_memory, (addr), \
         MEMTXATTRS_UNSPECIFIED, &(var), sizeof(var))
@@ -2288,15 +2291,33 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         PEEK(0x1FFF8250, i_l1);
         PEEK(0x1FFF8254, i_l2);
         PEEK(0x1FFF8258, i_l3);
+        /* Per-phase active power (1 s moving avg of P_inst).  Sent to
+         * DWIN reg 0x6000 ("Active Power") — single-phase mode sends
+         * g_i_diff_abs_l1 only; 3-phase sends sum of L1+L2+L3. */
+        PEEK(0x1FFF825C, p_l1);
+        PEEK(0x1FFF8260, p_l2);
+        PEEK(0x1FFF8264, p_l3);
+        /* Per-cycle P_L1 result (sum/cnt - bias).  Filled by
+         * rms_compute_final on every ZC.  Compare against p_l1
+         * (50-slot moving avg) and p_l1_bias (set by calibration). */
+        PEEK(0x2000C378, p_l1_cycle);
+        PEEK(0x2000C364, p_l1_bias);
+        /* I_L1 ADC zero offset converged during ADC self-test.
+         * Should be ~2048 if calibration ran with i_rms = 0. */
+        PEEK(0x2000C1D8, i_l1_zero_offset);
         PEEK(0x1FFF8270, compute_flag);
         PEEK(0x1FFF8274, cp_pilot_state);
         PEEK(0x1FFF827A, cp_state_valid);
         PEEK(0x1FFF828C, cp_stable);
         PEEK(0x1FFF8290, cp_raw);
         PEEK(0x1FFF8384, net485_node_id);
-        PEEK(0x2000C1C6, charge_h);
-        PEEK(0x2000C1C8, charge_s);   /* layout per modbus_send_charge_time */
-        PEEK(0x2000C1CA, charge_m);
+        /* Layout per modbus_send_charge_time @ 0x1e31c:
+         *   0x2000C1C6 = seconds, 0x2000C1C8 = minutes, 0x2000C1CA = hours.
+         * Earlier code mapped these to the wrong locals and peek printed
+         * the trio in ss:hh:mm order. */
+        PEEK(0x2000C1C6, charge_s);
+        PEEK(0x2000C1C8, charge_m);
+        PEEK(0x2000C1CA, charge_h);
         PEEK(0x2000DD44, phase_mode);
 #undef PEEK
 
@@ -2334,11 +2355,70 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                        u_aux1, u_aux2, u_aux3);
         monitor_printf(mon, "  I_L1/L2/L3       = %6.2f / %6.2f / %6.2f A\n",
                        i_l1, i_l2, i_l3);
+        monitor_printf(mon, "  P_L1/L2/L3       = %6.1f / %6.1f / %6.1f W"
+                       "  (sent to DWIN active-power reg)\n",
+                       p_l1, p_l2, p_l3);
+        monitor_printf(mon, "  P_L1 cycle/bias  = %.1f / %.1f W"
+                       "  (per-cycle and calibration bias)\n",
+                       p_l1_cycle, p_l1_bias);
+        monitor_printf(mon, "  I_L1 zero offset = %.1f"
+                       "  (raw ADC; should be ~2048)\n",
+                       i_l1_zero_offset);
         monitor_printf(mon, "\n");
         monitor_printf(mon, "Power & charge session:\n");
-        monitor_printf(mon, "  active_power     = %.1f W\n", active_power);
+        monitor_printf(mon, "  energy (kWh-ish) = %.3f"
+                       "  (g_active_power_w — sent to apparent-power"
+                       " reg, actually energy)\n", active_power);
         monitor_printf(mon, "  charge_time      = %02u:%02u:%02u (h:m:s)\n",
                        charge_h, charge_m, charge_s);
+        monitor_printf(mon, "\n");
+        /* Relay drives — read straight from the GPIO PODR shadow.
+         * Polarity per PCB trace (project_gpio_pinmap memory):
+         *   PD8 (4P contactor): low = energised (HF187F coil pulled to
+         *      GND through SOT-89 driver, returns +10VS through e-stop)
+         *   PE7 (PE closer):    low = energised (1P NO, connects P1→PE
+         *      through 4.7kΩ to inject ~49 mA RCD trip current)
+         *   PE14 (PSU inrush bypass): SPDT, selects between NTC inrush
+         *      path (high) and nominal 1.6 A fused path (low).  Per
+         *      overvoltage_relay_monitor @ 0x142b4: starts HIGH at boot,
+         *      flips to LOW after 5 s of V_L1_RMS < 300 V, reverts to
+         *      HIGH on V_L1_cycle > 310 V (overvoltage retreat).
+         * Status / driver-enable bits co-located:
+         *   PA8 = state-machine status bit (HIGH in state 1
+         *      vehicle_connected, briefly during relay_enable_charging
+         *      transition into state 2, and after 15 min in state 7
+         *      slave charging; LOW in idle, auth, charging_active,
+         *      first 15 min of charging_slave, e-stop, and disable).
+         *      Earlier "CP_CHARGE_EN" naming was wrong — it's LOW
+         *      during active charging.  Likely a status LED or
+         *      heartbeat to an aux board; PCB schematic to confirm.
+         *   PB7 = RCD_SUPPLY_EN — only toggled by relay_enable_charging
+         *      (HIGH) and relay_disable_charging (LOW), so HIGH iff a
+         *      charging session is active.
+         * Aux-contact mirror PD9 (HIGH = main relay energised) is now
+         * driven inverted from PD8 by the GPIO feedback model. */
+        bool pd8_low  = !((gpio_ports[3].podr >> 8)  & 1);
+        bool pe7_low  = !((gpio_ports[4].podr >> 7)  & 1);
+        bool pe14_nominal = !((gpio_ports[4].podr >> 14) & 1);
+        bool pa8_high  = (gpio_ports[0].podr >> 8)  & 1;
+        bool pb7_high  = (gpio_ports[1].podr >> 7)  & 1;
+        bool pd9_high  = (gpio_ports[3].podr >> 9)  & 1;
+        monitor_printf(mon, "Relays (GPIO PODR shadow):\n");
+        monitor_printf(mon, "  4P contactor PD8 = %s  feedback PD9 = %s\n",
+                       pd8_low  ? "LOW (energised)" : "HIGH (off)",
+                       pd9_high ? "HIGH (closed)"   : "LOW  (open)");
+        monitor_printf(mon, "  PE closer    PE7 = %s\n",
+                       pe7_low  ? "LOW (energised, RCD trip current flowing)"
+                                : "HIGH (off)");
+        monitor_printf(mon, "  PSU inrush   PE14= %s\n",
+                       pe14_nominal ? "LOW  (nominal 1.6A path)"
+                                    : "HIGH (NTC inrush / overvoltage retreat)");
+        monitor_printf(mon, "  PA8 status   PA8 = %s"
+                       "  (HIGH in state 1/transition; LOW elsewhere — purpose TBD)\n",
+                       pa8_high ? "HIGH" : "LOW ");
+        monitor_printf(mon, "  RCD_SUPPLY   PB7 = %s\n",
+                       pb7_high  ? "HIGH (RCD module powered, charging session active)"
+                                 : "LOW  (RCD module off)");
         monitor_printf(mon, "\n");
         monitor_printf(mon, "Switch / config (firmware view):\n");
         monitor_printf(mon, "  net485 node id   = %u\n", net485_node_id);
