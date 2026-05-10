@@ -175,15 +175,97 @@ static void apply_rotary_props(USWB11A2MachineState *m, HC32F460State *soc)
     }
 }
 
+/* Stashed at machine init time so the `world hard-reset` path can
+ * reload flash from disk without the MachineState handle. */
+static char *g_uswb11a2_kernel_filename;
+/* Set by uswb11a2_request_hard_reset() before
+ * qemu_system_reset_request().  uswb11a2_board_reset reads it,
+ * clears the flag, and runs the hard-reset extras (RAM wipe + flash
+ * reload) before the regular per-device reset path runs. */
+static bool g_uswb11a2_hard_reset_pending;
+
+/* Load (or reload) the kernel file into the flash RAM backing.
+ * Used at machine init and from the hard-reset path. */
+static void uswb11a2_load_flash(HC32F460State *soc, const char *filename)
+{
+    gchar *buf = NULL;
+    gsize  buf_len;
+    void  *flash_ptr;
+
+    if (!g_file_get_contents(filename, &buf, &buf_len, NULL)) {
+        error_report("Could not load kernel '%s'", filename);
+        exit(1);
+    }
+    if (buf_len > HC32F460_FLASH_SIZE) {
+        error_report("Kernel image too large: %zu > %d",
+                     buf_len, HC32F460_FLASH_SIZE);
+        g_free(buf);
+        exit(1);
+    }
+
+    flash_ptr = memory_region_get_ram_ptr(&soc->flash);
+    memcpy(flash_ptr, buf, buf_len);
+    if (buf_len < HC32F460_FLASH_SIZE) {
+        memset((uint8_t *)flash_ptr + buf_len, 0xFF,
+               HC32F460_FLASH_SIZE - buf_len);
+    }
+    /* Mark the flash region dirty so any TCG-cached translations of
+     * the previous content are invalidated. */
+    memory_region_set_dirty(&soc->flash, 0, HC32F460_FLASH_SIZE);
+    g_free(buf);
+
+    /* Patch function stubs: write BX LR (Thumb: 0x4770) */
+    for (size_t i = 0; i < STUB_ADDRESSES_USED; i++) {
+        uint32_t addr = stub_addresses[i] & ~1;
+        if (addr + 2 <= HC32F460_FLASH_SIZE) {
+            uint8_t *p = (uint8_t *)flash_ptr + addr;
+            p[0] = 0x70;  /* BX LR low byte */
+            p[1] = 0x47;  /* BX LR high byte */
+        }
+    }
+}
+
+/* Hard-reset request from the `world hard-reset` HMP command.  Sets a
+ * flag that uswb11a2_board_reset checks on the next reset cycle.  The
+ * caller still has to trigger the actual reset via
+ * qemu_system_reset_request(). */
+void uswb11a2_request_hard_reset(void)
+{
+    g_uswb11a2_hard_reset_pending = true;
+}
+
+/* Board-level reset hook (registered alongside the CPU reset).  On a
+ * normal reset this is a no-op — RAM and flash persist across the
+ * NVIC-style soft reset, matching real silicon.  On a hard reset
+ * (flag set by uswb11a2_request_hard_reset) it wipes both SRAM banks
+ * to zero and reloads flash from the kernel file, simulating a true
+ * power-cycle that loses RAM contents and re-fetches the on-flash
+ * image as it was on disk. */
+static void uswb11a2_board_reset(void *opaque)
+{
+    HC32F460State *soc = opaque;
+
+    if (!g_uswb11a2_hard_reset_pending) {
+        return;
+    }
+    g_uswb11a2_hard_reset_pending = false;
+
+    void *p3  = memory_region_get_ram_ptr(&soc->sram3);
+    void *p12 = memory_region_get_ram_ptr(&soc->sram12);
+    if (p3)  memset(p3,  0, HC32F460_SRAM3_SIZE);
+    if (p12) memset(p12, 0, HC32F460_SRAM12_SIZE);
+
+    if (g_uswb11a2_kernel_filename) {
+        uswb11a2_load_flash(soc, g_uswb11a2_kernel_filename);
+    }
+}
+
 static void uswb11a2_init(MachineState *machine)
 {
     USWB11A2MachineState *m = USWB11A2_MACHINE(machine);
     DeviceState *dev;
     HC32F460State *soc;
     Clock *sysclk, *refclk;
-    void *flash_ptr;
-    gchar *buf = NULL;
-    gsize buf_len;
 
     /* Create clocks — armv7m uses this for SysTick.
      * Real HCLK = 160 MHz, SysTick LOAD = 159999 → 1 ms FreeRTOS tick. */
@@ -222,38 +304,19 @@ static void uswb11a2_init(MachineState *machine)
     /* Load firmware directly into flash RAM, bypassing ROM blob mechanism.
      * armv7m_load_kernel uses load_image_targphys_as which creates a ROM
      * blob — rom_reset replays it at every reset, overwriting our patches.
-     * Instead, we load the file ourselves and copy into the flash RAM. */
+     * Instead, we load the file ourselves and copy into the flash RAM.
+     * Stash the path so the `world hard-reset` command can reload it. */
     if (machine->kernel_filename) {
-        if (!g_file_get_contents(machine->kernel_filename,
-                                 &buf, &buf_len, NULL)) {
-            error_report("Could not load kernel '%s'",
-                         machine->kernel_filename);
-            exit(1);
-        }
-        if (buf_len > HC32F460_FLASH_SIZE) {
-            error_report("Kernel image too large: %zu > %d",
-                         buf_len, HC32F460_FLASH_SIZE);
-            g_free(buf);
-            exit(1);
-        }
-
-        flash_ptr = memory_region_get_ram_ptr(&soc->flash);
-        memcpy(flash_ptr, buf, buf_len);
-        g_free(buf);
-
-        /* Patch function stubs: write BX LR (Thumb: 0x4770) */
-        for (size_t i = 0; i < STUB_ADDRESSES_USED; i++) {
-            uint32_t addr = stub_addresses[i] & ~1;
-            if (addr + 2 <= HC32F460_FLASH_SIZE) {
-                uint8_t *p = (uint8_t *)flash_ptr + addr;
-                p[0] = 0x70;  /* BX LR low byte */
-                p[1] = 0x47;  /* BX LR high byte */
-            }
-        }
+        g_free(g_uswb11a2_kernel_filename);
+        g_uswb11a2_kernel_filename = g_strdup(machine->kernel_filename);
+        uswb11a2_load_flash(soc, g_uswb11a2_kernel_filename);
     }
 
     /* Register CPU reset handler (same role as armv7m_load_kernel's
-     * qemu_register_reset — M-profile CPUs need explicit reset). */
+     * qemu_register_reset — M-profile CPUs need explicit reset).
+     * The board-level reset handler runs before it and applies the
+     * RAM-wipe + flash-reload extras for `world hard-reset`. */
+    qemu_register_reset(uswb11a2_board_reset, soc);
     qemu_register_reset(uswb11a2_cpu_reset, soc->armv7m.cpu);
 }
 

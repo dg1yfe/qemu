@@ -2056,9 +2056,16 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                         RFID enrolment).  trigger = brief
  *                                         100 ms press then auto-release.
  *   world show                          — display current world state
- *   world reset                         — cold-restart the wallbox SoC
- *                                         (equivalent to power-cycling;
- *                                         world model state is preserved)
+ *   world reset [hard]                  — reset the wallbox SoC.  Default
+ *                                         (no arg) is a soft reset, the
+ *                                         NVIC SYSRESETREQ equivalent;
+ *                                         RAM and flash persist.  With
+ *                                         "hard" wipes SRAM3+SRAM12 and
+ *                                         reloads flash from the kernel
+ *                                         file (in-session EFM programming
+ *                                         reverts) — power-cycle
+ *                                         equivalent.  World model state
+ *                                         is preserved across both.
  *   world rotary <name> <value>         — set a rotary config switch:
  *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
  *      current-max <0..4>  CH3 max-charge-current step
@@ -2671,16 +2678,32 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         } else {
             monitor_printf(mon, "Usage: world eeprom show\n");
         }
-    } else if (strcmp(cmd, "reset") == 0) {
-        /* Cold restart of the wallbox SoC.  Equivalent to power-cycling
-         * the board: ARM core resets via NVIC, all device models re-run
-         * their reset handlers, FreeRTOS restarts from the firmware's
-         * Reset_Handler, and the AT24C02 backing file is reloaded.
-         * The world model state (voltages, RFID, rotary, etc.) is
-         * preserved across the reset because it lives in the SoC
-         * device, which doesn't reset its world struct. */
-        monitor_printf(mon, "Cold-resetting wallbox...\n");
-        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    } else if (strncmp(cmd, "reset", 5) == 0 &&
+               (cmd[5] == '\0' || cmd[5] == ' ')) {
+        /*   world reset         soft reset (default — NVIC SYSRESETREQ
+         *                       equivalent; RAM and flash persist)
+         *   world reset hard    hard reset (power-cycle equivalent;
+         *                       SRAM3+SRAM12 wiped and flash reloaded
+         *                       from the kernel file so in-session EFM
+         *                       programming reverts)
+         * World model state (voltages, RFID, rotary, …) survives both
+         * — it represents the physical environment the simulator
+         * exposes, not on-chip state. */
+        const char *args = cmd + 5;
+        while (*args == ' ') args++;
+        if (*args == '\0') {
+            monitor_printf(mon,
+                "Soft-resetting wallbox (SYSRESETREQ-equivalent)...\n");
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        } else if (strcmp(args, "hard") == 0) {
+            monitor_printf(mon,
+                "Hard-resetting wallbox (RAM wipe + flash reload + reset)...\n");
+            uswb11a2_request_hard_reset();
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        } else {
+            monitor_printf(mon,
+                "Usage: world reset [hard]\n");
+        }
     } else if (strncmp(cmd, "show", 4) == 0) {
         const char *cp_state;
         if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";

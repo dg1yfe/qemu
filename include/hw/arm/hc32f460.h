@@ -358,4 +358,13 @@ void hc32f460_dma_trigger_channel(HC32F460State *s, int dma_unit, int channel);
  */
 void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel);
 
+/**
+ * Request a hard (power-cycle equivalent) reset on the next system
+ * reset cycle.  Defined in uswb11a2.c — the SoC layer can't carry
+ * this out alone since the kernel filename and SRAM region handles
+ * live at the board level.  Caller must follow up with
+ * qemu_system_reset_request() to actually trigger the reset.
+ */
+void uswb11a2_request_hard_reset(void);
+
 #endif /* HW_ARM_HC32F460_H */
