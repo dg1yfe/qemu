@@ -68,9 +68,11 @@
 #define HC32F460_USBFS_SIZE      0x11000      /* DWC2 MMIO size */
 #define HC32F460_USBFS_SYS_BASE  0x40055400
 #define HC32F460_USBFS_SYS_SIZE  0x400
-#define HC32F460_USBFS_IRQ       1            /* NVIC INT001_IRQn —
-                                               * INT_SRC_USBFS_GLB (event 275)
-                                               * is muxed here by main.c */
+/* USBFS IRQ doesn't have a fixed NVIC slot — the firmware's
+ * `usbh_isr_handler` programs INTC SEL[N] = INT_SRC_USBFS_GLB (event
+ * 275) where N is whatever slot it picks (currently 29).  DWC2's IRQ
+ * output is routed through hc32f460_intc_set_source_level() rather than
+ * being hardwired with sysbus_connect_irq. */
 
 #define HC32F460_TMR6_1_BASE    0x40018000
 #define HC32F460_TMR6_2_BASE    0x40018400

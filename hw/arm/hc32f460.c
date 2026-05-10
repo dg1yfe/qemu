@@ -225,7 +225,65 @@ static const MemoryRegionOps hc32f460_cmu_ops = {
  * Maps 128 interrupt sources to 32 NVIC IRQ lines.
  * SEL registers at offsets 0x5C..0x25B hold the source ID per slot.
  * Reset value is 0x1FF (unassigned).
+ *
+ * Two firing styles are supported:
+ *
+ *   - hc32f460_intc_fire_source() — pulses the matching NVIC slots.
+ *     Used by edge-style sources (Timer6 overflow, DMA BTC, etc.) that
+ *     have no persistent "is interrupting" state.
+ *
+ *   - hc32f460_intc_set_source_level() — propagates a level (0/1) to
+ *     all matching NVIC slots and remembers the source's current
+ *     level so a later SEL write reapplies it correctly.  Used by
+ *     level-style sources (DWC2 USB, etc.) whose IRQ output stays
+ *     asserted as long as unmasked status bits are set, and only
+ *     de-asserts after the firmware's ISR clears those bits.
+ *
+ * intc_source_level[] is module-scope state shared with the level-mode
+ * routing helpers below.  It survives reset by being explicitly zeroed
+ * in hc32f460_soc_reset.  The 512-entry size matches the 9-bit source
+ * ID width of the SEL register.
  */
+#define HC32F460_INTC_NUM_SOURCES   512
+
+/* INTC source IDs the wallbox firmware uses (informational; the firmware
+ * names them via INT_SRC_* in its SDK headers).  Only sources we route
+ * via level mode need a constant here. */
+#define EVT_SRC_USBFS_GLB           275
+
+static uint8_t intc_source_level[HC32F460_INTC_NUM_SOURCES];
+
+static void hc32f460_intc_apply_slot_level(HC32F460State *s, int slot)
+{
+    int src = s->intc_sel[slot] & 0x1FF;
+    qemu_set_irq(s->nvic_irq[slot], intc_source_level[src]);
+}
+
+static void hc32f460_intc_set_source_level(HC32F460State *s,
+                                            int source_id, int level)
+{
+    if (source_id < 0 || source_id >= HC32F460_INTC_NUM_SOURCES) {
+        return;
+    }
+    intc_source_level[source_id] = level ? 1 : 0;
+    /* Propagate to every NVIC slot currently routing this source.  When
+     * multiple sources share a slot (rare; firmware typically maps 1:1)
+     * the latest writer wins — fine for the wallbox's actual usage. */
+    for (int i = 0; i < HC32F460_NUM_IRQ; i++) {
+        if ((s->intc_sel[i] & 0x1FF) == (uint32_t)source_id) {
+            qemu_set_irq(s->nvic_irq[i], level ? 1 : 0);
+        }
+    }
+}
+
+/* Level-mode bridge from the DWC2 model's IRQ output to the INTC mux.
+ * Allocated via qemu_allocate_irq in hc32f460_soc_realize and connected
+ * to the controller's sysbus IRQ output. */
+static void hc32f460_intc_usbfs_handler(void *opaque, int n, int level)
+{
+    HC32F460State *s = opaque;
+    hc32f460_intc_set_source_level(s, EVT_SRC_USBFS_GLB, level);
+}
 
 static uint64_t hc32f460_intc_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -246,6 +304,11 @@ static void hc32f460_intc_write(void *opaque, hwaddr offset,
     if (offset >= 0x5C && offset < 0x5C + 128 * 4) {
         int idx = (offset - 0x5C) / 4;
         s->intc_sel[idx] = (uint32_t)value;
+        /* Reapply the new source's currently-tracked level to this NVIC
+         * slot.  Fixes the corner case where DWC2 (or another level
+         * source) asserts its IRQ before the firmware programs SEL — we
+         * still drive the slot high once it gets routed. */
+        hc32f460_intc_apply_slot_level(s, idx);
     }
 }
 
@@ -3304,6 +3367,11 @@ static void hc32f460_soc_reset(DeviceState *dev)
     for (int i = 0; i < 128; i++) {
         s->intc_sel[i] = 0x1FF;
     }
+    /* Drop any latched per-source level so a re-routed slot starts in
+     * the "no IRQ pending" state.  Cheaper than the equivalent per-slot
+     * de-assert sweep, since unassigned (0x1FF) sources naturally
+     * resolve to level 0 from this zeroed table. */
+    memset(intc_source_level, 0, sizeof(intc_source_level));
 
     /* CMU "ready" status bits stay set after reset. */
     memset(s->cmu_regs, 0xFF, sizeof(s->cmu_regs));
@@ -3554,8 +3622,14 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     sysbus_realize(SYS_BUS_DEVICE(&s->usbfs), &error_fatal);
     memory_region_add_subregion(sys_mem, HC32F460_USBFS_BASE,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->usbfs), 0));
-    sysbus_connect_irq(SYS_BUS_DEVICE(&s->usbfs), 0,
-                       s->nvic_irq[HC32F460_USBFS_IRQ]);
+    /* Route DWC2's level-triggered IRQ through the INTC mux instead of
+     * a hardcoded NVIC slot.  The firmware's `usbh_isr_handler` programs
+     * INTC SEL[29] = INT_SRC_USBFS_GLB (event 275) — the slot binding
+     * isn't fixed in silicon, the firmware can pick any free NVIC slot.
+     * Allocating an irq input that calls the level-mode router lets the
+     * INTC SEL register decide which NVIC line actually fires. */
+    qemu_irq usbfs_irq = qemu_allocate_irq(hc32f460_intc_usbfs_handler, s, 0);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->usbfs), 0, usbfs_irq);
 
     /* USBFS system-control register block (0x40055400 + 0x400) — only
      * carries the host/device mode select and a few PHY trim bits.
