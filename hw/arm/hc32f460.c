@@ -2092,7 +2092,59 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                         from the binary's RAM
  *   world dwinlog on|off                — toggle USART4 DWIN frame decoder
  *                                         (decoded frames printed to stderr)
+ *   world error set|clear <N>           — directly inject/clear ERROR N
+ *                                         in g_error_flags_active (and
+ *                                         the historical register on
+ *                                         set), bypassing the firmware's
+ *                                         suppress guard.  Distinct from
+ *                                         `world fault` (which simulates
+ *                                         a CP-pilot fault by driving
+ *                                         CP voltage to 0).
+ *   world error reset                   — zero both error registers and
+ *                                         clear the suppress flag (the
+ *                                         firmware's error_flags_reset
+ *                                         equivalent)
+ *   world error show                    — list active + historical bits
+ *                                         with code / mask / description
  */
+
+/* Short descriptions for the firmware's ERROR codes 1..22.  Codes
+ * 2/11/12/18 are reserved (no firmware setter exists).  Mirror of the
+ * dwin_emulator's table at tools/dwin_emulator.c:57-82 — the two
+ * binaries don't share a header so the table is duplicated, kept in
+ * lockstep manually.  Source: AGENTS.md "Error flag bitfield". */
+static const char *world_error_descriptions[24] = {
+    NULL,                                               /*  0: not used  */
+    "Housing temperature out of range",                 /*  1            */
+    NULL,                                               /*  2 (reserved) */
+    "Overcurrent: >10% setpoint (5 s)",                 /*  3            */
+    "Overcurrent: >100% setpoint (1.5 s)",              /*  4            */
+    "RCD tripped during charging",                      /*  5            */
+    "RCD self-test failed",                             /*  6            */
+    "Undervoltage",                                     /*  7            */
+    "Overvoltage",                                      /*  8            */
+    "Relay contact error (welded/stuck)",               /*  9            */
+    "Internal relay/component fault",                   /* 10            */
+    NULL,                                               /* 11 (reserved) */
+    NULL,                                               /* 12 (reserved) */
+    "PE loop continuity failed",                        /* 13            */
+    "CP voltage incorrect",                             /* 14            */
+    "CP/PE short-circuit",                              /* 15            */
+    "Phase error / severe imbalance",                   /* 16            */
+    "Loss of phase / no mains detected",                /* 17            */
+    NULL,                                               /* 18 (reserved) */
+    "RS485 master conflict / duplicate",                /* 19            */
+    "RS485 slave: lost master",                         /* 20            */
+    "RS485 node-ID / address error",                    /* 21            */
+    "Voltage / ADC self-check failed",                  /* 22            */
+    NULL,                                               /* 23: not used  */
+};
+
+/* g_error_flags_* RAM addresses.  Layout per AGENTS.md:798-801. */
+#define WALLBOX_ERR_ACTIVE_ADDR     0x1FFF8340
+#define WALLBOX_ERR_HISTORICAL_ADDR 0x1FFF8344
+#define WALLBOX_ERR_SUPPRESS_ADDR   0x1FFF8348
+
 void hmp_world(Monitor *mon, const QDict *qdict)
 {
     HC32F460State *s = g_hc32f460_soc;
@@ -2104,7 +2156,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|peek|show|reset\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset\n");
         return;
     }
 
@@ -2453,6 +2505,142 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             monitor_printf(mon,
                 "Usage: world rotary <node|current-max|meter|role|show> [<value>]\n");
         }
+    } else if (strncmp(cmd, "error", 5) == 0 &&
+               (cmd[5] == '\0' || cmd[5] == ' ')) {
+        /* Direct error-flag injection.  Bypasses the firmware's
+         * suppress guard so the user can inject errors regardless of
+         * whether the firmware has armed the suppressor.  See the
+         * help block above and AGENTS.md "Error flag bitfield" for
+         * the per-code semantics. */
+        const char *args = cmd + 5;
+        while (*args == ' ') args++;
+        char which[16] = {0};
+        char extra[16] = {0};
+        int  n = sscanf(args, "%15s %15s", which, extra);
+
+        if (n < 1 || strcmp(which, "show") == 0) {
+            uint32_t active = 0, historical = 0;
+            uint8_t  suppress = 0;
+            address_space_read(&address_space_memory,
+                               WALLBOX_ERR_ACTIVE_ADDR,
+                               MEMTXATTRS_UNSPECIFIED, &active, 4);
+            address_space_read(&address_space_memory,
+                               WALLBOX_ERR_HISTORICAL_ADDR,
+                               MEMTXATTRS_UNSPECIFIED, &historical, 4);
+            address_space_read(&address_space_memory,
+                               WALLBOX_ERR_SUPPRESS_ADDR,
+                               MEMTXATTRS_UNSPECIFIED, &suppress, 1);
+            monitor_printf(mon,
+                "Error flags:\n"
+                "  Active     0x%08X  @ 0x%08X\n"
+                "  Historical 0x%08X  @ 0x%08X\n"
+                "  Suppress   %u           @ 0x%08X\n",
+                active, WALLBOX_ERR_ACTIVE_ADDR,
+                historical, WALLBOX_ERR_HISTORICAL_ADDR,
+                suppress, WALLBOX_ERR_SUPPRESS_ADDR);
+            uint32_t any = active | historical;
+            if (any == 0) {
+                monitor_printf(mon, "  (no error bits set)\n");
+                return;
+            }
+            monitor_printf(mon, "  Decoded:\n");
+            for (int code = 1; code <= 22; code++) {
+                uint32_t mask = 1u << (code - 1);
+                if (!(any & mask)) {
+                    continue;
+                }
+                const char *desc =
+                    (code < 24 && world_error_descriptions[code])
+                        ? world_error_descriptions[code]
+                        : "(reserved — no firmware setter)";
+                monitor_printf(mon,
+                    "    ERROR %2d  mask 0x%06X  %s%s%s\n",
+                    code, mask,
+                    (active & mask) ? "[A] " : "    ",
+                    (historical & mask) ? "[H] " : "    ",
+                    desc);
+            }
+            return;
+        }
+
+        if (strcmp(which, "reset") == 0) {
+            uint32_t zero32 = 0;
+            uint8_t  zero8  = 0;
+            address_space_write(&address_space_memory,
+                                WALLBOX_ERR_ACTIVE_ADDR,
+                                MEMTXATTRS_UNSPECIFIED, &zero32, 4);
+            address_space_write(&address_space_memory,
+                                WALLBOX_ERR_HISTORICAL_ADDR,
+                                MEMTXATTRS_UNSPECIFIED, &zero32, 4);
+            address_space_write(&address_space_memory,
+                                WALLBOX_ERR_SUPPRESS_ADDR,
+                                MEMTXATTRS_UNSPECIFIED, &zero8, 1);
+            monitor_printf(mon,
+                "Error flags reset (active + historical zeroed, "
+                "suppress cleared)\n");
+            return;
+        }
+
+        if (strcmp(which, "set") != 0 && strcmp(which, "clear") != 0) {
+            monitor_printf(mon,
+                "Usage: world error set|clear <1..22>\n"
+                "       world error reset\n"
+                "       world error show\n");
+            return;
+        }
+
+        if (n < 2) {
+            monitor_printf(mon,
+                "Usage: world error %s <1..22>\n", which);
+            return;
+        }
+        char *endp = NULL;
+        long parsed = strtol(extra, &endp, 0);
+        if (endp == extra || *endp != '\0' || parsed < 1 || parsed > 22) {
+            monitor_printf(mon,
+                "Usage: world error %s <1..22>\n", which);
+            return;
+        }
+        unsigned code = (unsigned)parsed;
+        uint32_t mask = 1u << (code - 1);
+        const char *desc = world_error_descriptions[code];
+        bool reserved = (desc == NULL);
+
+        uint32_t active = 0;
+        address_space_read(&address_space_memory,
+                           WALLBOX_ERR_ACTIVE_ADDR,
+                           MEMTXATTRS_UNSPECIFIED, &active, 4);
+
+        if (strcmp(which, "set") == 0) {
+            active |= mask;
+            address_space_write(&address_space_memory,
+                                WALLBOX_ERR_ACTIVE_ADDR,
+                                MEMTXATTRS_UNSPECIFIED, &active, 4);
+            uint32_t hist = 0;
+            address_space_read(&address_space_memory,
+                               WALLBOX_ERR_HISTORICAL_ADDR,
+                               MEMTXATTRS_UNSPECIFIED, &hist, 4);
+            hist |= mask;
+            address_space_write(&address_space_memory,
+                                WALLBOX_ERR_HISTORICAL_ADDR,
+                                MEMTXATTRS_UNSPECIFIED, &hist, 4);
+            monitor_printf(mon,
+                "ERROR %u set (mask 0x%06X) — %s%s\n",
+                code, mask,
+                desc ? desc : "(reserved — no firmware setter)",
+                reserved ? "" : "");
+        } else { /* clear */
+            active &= ~mask;
+            address_space_write(&address_space_memory,
+                                WALLBOX_ERR_ACTIVE_ADDR,
+                                MEMTXATTRS_UNSPECIFIED, &active, 4);
+            monitor_printf(mon,
+                "ERROR %u cleared (mask 0x%06X) — %s\n"
+                "  (historical bit not cleared; use `world error reset` "
+                "to wipe both)\n",
+                code, mask,
+                desc ? desc : "(reserved — no firmware setter)");
+        }
     } else if (strncmp(cmd, "dwinlog", 7) == 0) {
         const char *args = cmd + 7;
         while (*args == ' ') args++;
@@ -2753,7 +2941,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|peek|show|reset\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset\n");
     }
 }
 
