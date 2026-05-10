@@ -262,6 +262,13 @@ struct HC32F460State {
     uint8_t pwc_regs[HC32F460_PWC_SIZE];
     uint8_t pwc_ctrl_regs[HC32F460_PWC_CTRL_SIZE];
 
+    /* EFM (Embedded Flash Memory) controller state.  Only FRMC and FWMC
+     * have firmware-visible backing; FAPRT collapses into a single
+     * unlocked/locked bool. */
+    bool     efm_unlocked;
+    uint32_t efm_frmc;
+    uint32_t efm_fwmc;
+
     /* USART register backing store: BRR, CR1, CR2, CR3, PR per instance */
     uint32_t usart_brr[HC32F460_NUM_USART];
     uint32_t usart_cr1[HC32F460_NUM_USART];

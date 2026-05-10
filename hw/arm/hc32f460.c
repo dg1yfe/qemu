@@ -34,24 +34,143 @@ static HC32F460State *g_hc32f460_soc;
 
 /* ── EFM (Embedded Flash Memory controller) ─────────────────────
  *
- * The firmware checks EFM status before and after flash operations.
- * We return 0xFFFFFFFF for all reads (everything ready/unlocked).
+ * Five firmware-visible registers (verified by decompiling every
+ * efm_* function in dumps/flash.bin):
+ *
+ *   0x000 FAPRT  unlock gate.  Writing 0x3210 or 0x123 unlocks; any
+ *                other value re-locks.  Reads as 0 unlocked / 1 locked
+ *                (the firmware's relock path checks `==1`, the LVD-config
+ *                path checks `==0`).
+ *   0x008 FRMC   wait-state / LVM bits.  Backing store, no live semantics.
+ *   0x00C FWMC   bit 0 = PEMOD enable, bits[6:4] = mode (4 = sector
+ *                erase, 1 = single program).  Read at trigger time to
+ *                pick the operation; backing store otherwise.
+ *   0x010 FSR    bit 8 = RDY.  We complete erase/program synchronously
+ *                inside the trigger store handler, so always report ready.
+ *   0x014 FSCLR  W1C error/OPTEND clear.  Writes ignored, reads return 0.
+ *
+ * The actual erase/program work happens in hc32f460_flash_write below
+ * (the rom_device write trap on the flash MR), gated on FAPRT/FWMC.
  */
+
+#define EFM_FAPRT_UNLOCK_KEY1   0x3210
+#define EFM_FAPRT_UNLOCK_KEY2   0x0123
+#define EFM_FWMC_PEMOD          0x01
+#define EFM_FWMC_MODE_MASK      0x70
+#define EFM_FWMC_MODE_PROGRAM   0x10
+#define EFM_FWMC_MODE_ERASE     0x40
+#define EFM_FSR_RDY             0x100
+#define EFM_FLASH_SECTOR_SIZE   0x2000      /* 8 KB */
 
 static uint64_t hc32f460_efm_read(void *opaque, hwaddr offset, unsigned size)
 {
-    return 0xFFFFFFFF;
+    HC32F460State *s = HC32F460_SOC(opaque);
+
+    switch (offset) {
+    case 0x000:                 /* FAPRT */
+        return s->efm_unlocked ? 0 : 1;
+    case 0x008:                 /* FRMC */
+        return s->efm_frmc;
+    case 0x00C:                 /* FWMC */
+        return s->efm_fwmc;
+    case 0x010:                 /* FSR — synchronous ops, always ready */
+        return EFM_FSR_RDY;
+    case 0x014:                 /* FSCLR */
+        return 0;
+    default:
+        return 0;
+    }
 }
 
 static void hc32f460_efm_write(void *opaque, hwaddr offset,
                                 uint64_t value, unsigned size)
 {
+    HC32F460State *s = HC32F460_SOC(opaque);
+    uint32_t v = (uint32_t)value;
+
+    switch (offset) {
+    case 0x000:                 /* FAPRT */
+        s->efm_unlocked = (v == EFM_FAPRT_UNLOCK_KEY1 ||
+                           v == EFM_FAPRT_UNLOCK_KEY2);
+        break;
+    case 0x008:                 /* FRMC */
+        s->efm_frmc = v;
+        break;
+    case 0x00C:                 /* FWMC — armed mode for the next flash store */
+        s->efm_fwmc = v;
+        break;
+    case 0x014:                 /* FSCLR — ack errors/OPTEND, no state to clear */
+        break;
+    default:
+        break;
+    }
 }
 
 static const MemoryRegionOps hc32f460_efm_ops = {
     .read = hc32f460_efm_read,
     .write = hc32f460_efm_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* Flash MR write trap.  Reads bypass this handler (rom_device serves
+ * them from the host RAM backing).  Writes only land if EFM is armed
+ * for an erase or program; everything else is dropped, so a stray
+ * pointer can't accidentally rewrite flash. */
+static void hc32f460_flash_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+    uint8_t *ram;
+    uint32_t mode;
+
+    if (!s->efm_unlocked || !(s->efm_fwmc & EFM_FWMC_PEMOD)) {
+        return;
+    }
+
+    ram = memory_region_get_ram_ptr(&s->flash);
+    mode = s->efm_fwmc & EFM_FWMC_MODE_MASK;
+
+    if (mode == EFM_FWMC_MODE_ERASE) {
+        hwaddr sector_base = offset & ~(hwaddr)(EFM_FLASH_SECTOR_SIZE - 1);
+        memset(ram + sector_base, 0xFF, EFM_FLASH_SECTOR_SIZE);
+        memory_region_set_dirty(&s->flash, sector_base, EFM_FLASH_SECTOR_SIZE);
+        return;
+    }
+
+    if (mode == EFM_FWMC_MODE_PROGRAM) {
+        if (offset + size > HC32F460_FLASH_SIZE) {
+            return;
+        }
+        /* Real-flash AND-merge: programming can only flip 1→0.  Read
+         * existing bytes, AND in the new value, write back.  Warn if
+         * any bit the firmware wants to *set* (1) is currently 0 — the
+         * cell can't be re-set without an erase, so AND-merge silently
+         * keeps it 0.  Indicates the firmware skipped an erase, or our
+         * model missed one. */
+        for (unsigned i = 0; i < size; i++) {
+            uint8_t cur = ram[offset + i];
+            uint8_t new_byte = (uint8_t)(value >> (i * 8));
+            uint8_t merged = cur & new_byte;
+            if (new_byte & ~cur) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                    "hc32f460_efm: program of non-blank flash @ 0x%05" HWADDR_PRIx
+                    " (cur=0x%02x new=0x%02x merged=0x%02x)\n",
+                    (hwaddr)(offset + i), cur, new_byte, merged);
+            }
+            ram[offset + i] = merged;
+        }
+        memory_region_set_dirty(&s->flash, offset, size);
+        return;
+    }
+}
+
+static const MemoryRegionOps hc32f460_flash_ops = {
+    .write = hc32f460_flash_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
     .impl.min_access_size = 1,
     .impl.max_access_size = 4,
 };
@@ -3376,6 +3495,12 @@ static void hc32f460_soc_reset(DeviceState *dev)
     /* CMU "ready" status bits stay set after reset. */
     memset(s->cmu_regs, 0xFF, sizeof(s->cmu_regs));
 
+    /* EFM back to locked, no op armed.  Flash content survives the soft
+     * reset (RAM-preserved across NVIC SYSRESETREQ on real silicon too). */
+    s->efm_unlocked = false;
+    s->efm_frmc = 0;
+    s->efm_fwmc = 0;
+
     /* Reapply the role strap (PF2) from the world's rotary setting,
      * since we just clobbered Port F's PODR. */
     hc32f460_rotary_apply_role();
@@ -3418,9 +3543,15 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     if (*errp) return;
     memory_region_add_subregion(sys_mem, HC32F460_SRAM12_BASE, &s->sram12);
 
-    /* ── Flash (RAM to allow runtime patching of stubs) ────────── */
-    memory_region_init_ram(&s->flash, OBJECT(dev), "hc32f460.flash",
-                           HC32F460_FLASH_SIZE, errp);
+    /* ── Flash (rom_device — reads served from host RAM backing,
+     *           writes trapped by hc32f460_flash_ops to enforce EFM
+     *           erase/program semantics).  uswb11a2.c still memcpy's
+     *           the kernel image into the backing via ram_ptr, so the
+     *           load path is unchanged. */
+    memory_region_init_rom_device(&s->flash, OBJECT(dev),
+                                  &hc32f460_flash_ops, s,
+                                  "hc32f460.flash",
+                                  HC32F460_FLASH_SIZE, errp);
     if (*errp) return;
     memory_region_add_subregion(sys_mem, HC32F460_FLASH_BASE, &s->flash);
 
