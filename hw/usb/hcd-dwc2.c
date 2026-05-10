@@ -409,13 +409,16 @@ static const char *speeds[] = {
     "low", "full", "high"
 };
 
-static void dwc2_attach(USBPort *port)
+/* Drive the host port "device attached" signaling: set the speed bits,
+ * pick a frame interval, set CONNDET|CONNSTS in HPRT0, start the bus
+ * and raise the global port-interrupt.  Factored out of dwc2_attach so
+ * the same actions can be replayed when port power transitions from
+ * off to on with a device that was attached earlier (see hreg_write
+ * HPRT0 case below). */
+static void dwc2_signal_attach(DWC2State *s)
 {
-    DWC2State *s = port->opaque;
+    USBPort *port = &s->uport;
     int hispd = 0;
-
-    trace_usb_dwc2_attach(port);
-    assert(port->index == 0);
 
     if (!port->dev || !port->dev->attached) {
         return;
@@ -459,6 +462,33 @@ static void dwc2_attach(USBPort *port)
 
     dwc2_bus_start(s);
     dwc2_raise_global_irq(s, GINTSTS_PRTINT);
+}
+
+static void dwc2_attach(USBPort *port)
+{
+    DWC2State *s = port->opaque;
+
+    trace_usb_dwc2_attach(port);
+    assert(port->index == 0);
+
+    if (!port->dev || !port->dev->attached) {
+        return;
+    }
+
+    /* Real silicon gates connect-detection on the port being powered:
+     * with PrtPwr off the PHY is dark and the port can't see a device.
+     * If the device is attached at QEMU machine-init time but the
+     * firmware hasn't enabled PrtPwr yet, raising CONNDET here would
+     * be lost — the firmware's first PrtPwr-enable HPRT write would
+     * read CONNDET=1 and write it back, which is W1C and clears it
+     * before the firmware's port-interrupt handler ever sees it.
+     * Defer signaling until PrtPwr goes high; the HPRT0 write handler
+     * replays the attach in that case. */
+    if (!(s->hprt0 & HPRT0_PWR)) {
+        return;
+    }
+
+    dwc2_signal_attach(s);
 }
 
 static void dwc2_detach(USBPort *port)
@@ -940,11 +970,22 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
     }
 
     if (prst) {
-        trace_usb_dwc2_hreg0_write(addr, hreg0nm[index], orig, old,
-                                   val & ~HPRT0_CONNDET);
+        trace_usb_dwc2_hreg0_write(addr, hreg0nm[index], orig, old, val);
         trace_usb_dwc2_hreg0_action("call usb_port_reset");
         usb_port_reset(&s->uport);
-        val &= ~HPRT0_CONNDET;
+        /* usb_port_reset detaches and re-attaches, which calls
+         * dwc2_attach → dwc2_signal_attach → s->hprt0 |=
+         * HPRT0_CONNDET | HPRT0_CONNSTS.  Merge those bits into
+         * val so the trailing `*mmio = val` doesn't undo them.
+         * Original code cleared CONNDET unconditionally here, which
+         * masked the connect event for device-attached-at-boot when
+         * the firmware drives port reset before processing the
+         * initial connect interrupt (HC32F460 USB-stick firmware
+         * update path). */
+        val |= s->hprt0 & (HPRT0_CONNDET | HPRT0_CONNSTS | HPRT0_SPD_MASK);
+        if (val & HPRT0_CONNDET) {
+            iflg = 1;   /* re-asserted CONNDET means PRTINT pending */
+        }
     } else {
         trace_usb_dwc2_hreg0_write(addr, hreg0nm[index], orig, old, val);
     }
@@ -957,6 +998,16 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
     } else if (iflg < 0) {
         trace_usb_dwc2_hreg0_action("disable PRTINT");
         dwc2_lower_global_irq(s, GINTSTS_PRTINT);
+    }
+
+    /* Deferred-attach replay: if PrtPwr just went from 0→1 and a USB
+     * device is attached on the port (because dwc2_attach got an early
+     * call from machine init before the firmware enabled PrtPwr), drive
+     * the attach signaling now so the firmware sees a connect event. */
+    if (addr == HPRT0 && !(old & HPRT0_PWR) && (val & HPRT0_PWR) &&
+        s->uport.dev && s->uport.dev->attached &&
+        !(*mmio & HPRT0_CONNSTS)) {
+        dwc2_signal_attach(s);
     }
 }
 
