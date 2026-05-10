@@ -3428,8 +3428,13 @@ static void hc32f460_soc_init(Object *obj)
 
     /* USBFS host controller — Synopsys DWC2 OTG core.  Wired up below
      * in soc_realize.  The DMA bus is the system memory (the controller
-     * sees the same address space as the CPU). */
+     * sees the same address space as the CPU).  USBFS on the HC32F460
+     * is FS-only (12 Mbps); we set usb_version=1 so the port advertises
+     * only LOW+FULL speed masks.  Otherwise QEMU's usb-storage attaches
+     * at HS, the bus runs at HS, and the FS-mode firmware can't talk
+     * to it (every SETUP STALLs). */
     object_initialize_child(obj, "usbfs", &s->usbfs, TYPE_DWC2_USB);
+    qdev_prop_set_uint32(DEVICE(&s->usbfs), "usb_version", 1);
     object_property_add_const_link(OBJECT(&s->usbfs), "dma-mr",
                                    OBJECT(get_system_memory()));
 
