@@ -696,6 +696,16 @@ static void button_release_cb(void *opaque)
     gpio_ports[4].podr |= (1u << 3);
 }
 
+/* QEMUTimer + release callback for `world select` — Button 2 (PA10),
+ * the manual "select / cycle charge current" button.  Mirrors the
+ * Button 37 path but on Port A bit 10. */
+static QEMUTimer *select_release_timer;
+
+static void select_release_cb(void *opaque)
+{
+    gpio_ports[0].podr |= (1u << 10);
+}
+
 /* Apply the PF2 hardware role strap based on the current world model
  * setting.  PF2 low = master PCB, PF2 high = slave PCB.  The firmware
  * reads this once at boot in role_detect() and stores it in
@@ -2055,6 +2065,11 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                       — drive PE3 (button 37, update /
  *                                         RFID enrolment).  trigger = brief
  *                                         100 ms press then auto-release.
+ *   world select                        — tap PA10 (Button 2, current-select).
+ *                                         Cycles g_max_charge_current_A through
+ *                                         the role+phase-allowed values and
+ *                                         persists the new value to EEPROM.
+ *                                         Single-shot: 100 ms press + release.
  *   world show                          — display current world state
  *   world reset [hard]                  — reset the wallbox SoC.  Default
  *                                         (no arg) is a soft reset, the
@@ -2089,7 +2104,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     const char *cmd = qdict_get_try_str(qdict, "cmd");
     if (!cmd || *cmd == '\0') {
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|rotary|peek|show|reset\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|peek|show|reset\n");
         return;
     }
 
@@ -2344,6 +2359,20 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             monitor_printf(mon,
                 "Usage: world button press|release|trigger|status\n");
         }
+    } else if (strncmp(cmd, "select", 6) == 0 &&
+               (cmd[6] == '\0' || cmd[6] == ' ')) {
+        /* Button 2 (current-select) on PA10 (port A, bit 10).  Active-
+         * low.  This command always does the press-wait-release cycle
+         * (100 ms hold) — mirrors a real user tap on the front panel
+         * button that cycles g_max_charge_current_A through the role/
+         * phase-allowed values and persists the new value to EEPROM
+         * (button_cycle_charge_current_limit @ 0x1BE5C). */
+        gpio_ports[0].podr &= ~(1u << 10);
+        hc32f460_gpio_update_feedback();
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        timer_mod(select_release_timer, now + 100 * 1000 * 1000LL);
+        monitor_printf(mon,
+            "Select button triggered (PA10 LOW for 100ms then HIGH)\n");
     } else if (strncmp(cmd, "rotary", 6) == 0) {
         const char *args = cmd + 6;
         while (*args == ' ') args++;
@@ -2724,7 +2753,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|rotary|peek|show|reset\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|peek|show|reset\n");
     }
 }
 
@@ -3559,6 +3588,10 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     /* Auto-release timer for `world button trigger` (PE3 brief press) */
     button_release_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                         button_release_cb, NULL);
+
+    /* Auto-release timer for `world select` (PA10 brief press) */
+    select_release_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                        select_release_cb, NULL);
 
     /* ── RAM ─────────────────────────────────────────────────── */
     memory_region_init_ram(&s->sram3, OBJECT(dev), "hc32f460.sram3",
