@@ -11,6 +11,8 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
+#include "qemu/bswap.h"
+#include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "hw/arm/hc32f460.h"
 #include "hw/core/irq.h"
@@ -114,6 +116,180 @@ static const MemoryRegionOps hc32f460_efm_ops = {
     .impl.max_access_size = 4,
 };
 
+/* ── Flash overlay: write-through file backing for EFM ops ────────
+ *
+ * File layout (see plan in /Users/eligs/.claude/plans/flash-overlay-
+ * persistence.md):
+ *
+ *   0x00..0x07   magic    "USWBFLSH"
+ *   0x08..0x0B   version  u32 LE, currently 1
+ *   0x0C..0x0F   sector_size  u32 LE, currently 8192 (0x2000)
+ *   0x10..0x17   sector_bitmap  u64 LE, bit n ⇔ sector n overlaid
+ *   0x18..0xFF   reserved (zero)
+ *   0x100 + n*0x2000   sector data (sparse — only set sectors take disk)
+ */
+#define FLASH_OVERLAY_MAGIC       "USWBFLSH"
+#define FLASH_OVERLAY_MAGIC_LEN   8
+#define FLASH_OVERLAY_VERSION     1u
+#define FLASH_OVERLAY_HEADER_SIZE 0x100
+#define FLASH_OVERLAY_NUM_SECTORS (HC32F460_FLASH_SIZE / EFM_FLASH_SECTOR_SIZE)
+
+/* Offset of sector n's data in the overlay file. */
+#define FLASH_OVERLAY_SECTOR_OFFSET(n) \
+    (FLASH_OVERLAY_HEADER_SIZE + (uint64_t)(n) * EFM_FLASH_SECTOR_SIZE)
+
+static bool flash_overlay_write_header(HC32F460State *s)
+{
+    uint8_t hdr[FLASH_OVERLAY_HEADER_SIZE] = { 0 };
+    memcpy(hdr, FLASH_OVERLAY_MAGIC, FLASH_OVERLAY_MAGIC_LEN);
+    stl_le_p(&hdr[0x08], FLASH_OVERLAY_VERSION);
+    stl_le_p(&hdr[0x0C], EFM_FLASH_SECTOR_SIZE);
+    stq_le_p(&hdr[0x10], s->flash_overlay_bitmap);
+    if (pwrite(s->flash_overlay_fd, hdr, sizeof(hdr), 0) != sizeof(hdr)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "flash-overlay: header pwrite failed (%s): %s\n",
+                      s->flash_overlay_path, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+/* Called from the EFM write trap after the in-RAM update has been
+ * applied.  `sector_idx` identifies the affected 8 KB sector;
+ * `byte_off` and `len` specify the byte range within the sector that
+ * was modified (for ERASE this is the whole sector). */
+static void flash_overlay_record_write(HC32F460State *s, unsigned sector_idx,
+                                       unsigned byte_off, unsigned len)
+{
+    if (s->flash_overlay_fd < 0) {
+        return;
+    }
+
+    uint8_t *ram = memory_region_get_ram_ptr(&s->flash);
+    uint64_t sector_file_off = FLASH_OVERLAY_SECTOR_OFFSET(sector_idx);
+    bool first_touch = !(s->flash_overlay_bitmap & (1ULL << sector_idx));
+
+    if (first_touch) {
+        /* Snapshot the full 8 KB sector — captures the kernel baseline
+         * plus the change we just merged.  Subsequent writes within
+         * this sector only patch the modified bytes. */
+        if (pwrite(s->flash_overlay_fd,
+                   ram + sector_idx * EFM_FLASH_SECTOR_SIZE,
+                   EFM_FLASH_SECTOR_SIZE,
+                   sector_file_off) != EFM_FLASH_SECTOR_SIZE) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "flash-overlay: sector %u snapshot pwrite failed: %s\n",
+                          sector_idx, strerror(errno));
+            return;
+        }
+        s->flash_overlay_bitmap |= (1ULL << sector_idx);
+        if (!flash_overlay_write_header(s)) {
+            return;
+        }
+    } else {
+        unsigned base = sector_idx * EFM_FLASH_SECTOR_SIZE + byte_off;
+        if (pwrite(s->flash_overlay_fd, ram + base, len,
+                   sector_file_off + byte_off) != (ssize_t)len) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "flash-overlay: sector %u patch pwrite failed: %s\n",
+                          sector_idx, strerror(errno));
+        }
+    }
+}
+
+int hc32f460_flash_overlay_init(HC32F460State *s, const char *path)
+{
+    int fd;
+    struct stat st;
+    uint8_t hdr[FLASH_OVERLAY_HEADER_SIZE];
+
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        error_report("flash-overlay: cannot open '%s': %s",
+                     path, strerror(errno));
+        return -1;
+    }
+
+    if (fstat(fd, &st) != 0) {
+        error_report("flash-overlay: fstat '%s' failed: %s",
+                     path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    s->flash_overlay_fd = fd;
+    s->flash_overlay_path = g_strdup(path);
+
+    if (st.st_size == 0) {
+        /* Freshly created — write a clean header, no sectors overlaid. */
+        s->flash_overlay_bitmap = 0;
+        if (!flash_overlay_write_header(s)) {
+            return -1;
+        }
+        return 0;
+    }
+
+    if (st.st_size < FLASH_OVERLAY_HEADER_SIZE) {
+        error_report("flash-overlay: '%s' is %lld bytes, smaller than "
+                     "the %d-byte header", path, (long long)st.st_size,
+                     FLASH_OVERLAY_HEADER_SIZE);
+        return -1;
+    }
+
+    if (pread(fd, hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+        error_report("flash-overlay: header pread '%s' failed: %s",
+                     path, strerror(errno));
+        return -1;
+    }
+
+    if (memcmp(hdr, FLASH_OVERLAY_MAGIC, FLASH_OVERLAY_MAGIC_LEN) != 0) {
+        error_report("flash-overlay: '%s' has wrong magic (expected '%s')",
+                     path, FLASH_OVERLAY_MAGIC);
+        return -1;
+    }
+
+    uint32_t ver = ldl_le_p(&hdr[0x08]);
+    if (ver != FLASH_OVERLAY_VERSION) {
+        error_report("flash-overlay: '%s' has version %u, expected %u",
+                     path, ver, FLASH_OVERLAY_VERSION);
+        return -1;
+    }
+
+    uint32_t ssize = ldl_le_p(&hdr[0x0C]);
+    if (ssize != EFM_FLASH_SECTOR_SIZE) {
+        error_report("flash-overlay: '%s' sector_size=%u, expected %u",
+                     path, ssize, EFM_FLASH_SECTOR_SIZE);
+        return -1;
+    }
+
+    s->flash_overlay_bitmap = ldq_le_p(&hdr[0x10]);
+
+    /* Apply each overlaid sector over the kernel-loaded flash MR. */
+    uint8_t *ram = memory_region_get_ram_ptr(&s->flash);
+    unsigned applied = 0;
+    for (unsigned n = 0; n < FLASH_OVERLAY_NUM_SECTORS; n++) {
+        if (!(s->flash_overlay_bitmap & (1ULL << n))) {
+            continue;
+        }
+        if (pread(fd, ram + n * EFM_FLASH_SECTOR_SIZE,
+                  EFM_FLASH_SECTOR_SIZE,
+                  FLASH_OVERLAY_SECTOR_OFFSET(n)) != EFM_FLASH_SECTOR_SIZE) {
+            error_report("flash-overlay: sector %u pread '%s' failed: %s",
+                         n, path, strerror(errno));
+            return -1;
+        }
+        memory_region_set_dirty(&s->flash,
+                                n * EFM_FLASH_SECTOR_SIZE,
+                                EFM_FLASH_SECTOR_SIZE);
+        applied++;
+    }
+
+    qemu_log("flash-overlay: '%s' applied %u/%u sector%s\n",
+             path, applied, FLASH_OVERLAY_NUM_SECTORS,
+             applied == 1 ? "" : "s");
+    return 0;
+}
+
 /* Flash MR write trap.  Reads bypass this handler (rom_device serves
  * them from the host RAM backing).  Writes only land if EFM is armed
  * for an erase or program; everything else is dropped, so a stray
@@ -134,8 +310,10 @@ static void hc32f460_flash_write(void *opaque, hwaddr offset,
 
     if (mode == EFM_FWMC_MODE_ERASE) {
         hwaddr sector_base = offset & ~(hwaddr)(EFM_FLASH_SECTOR_SIZE - 1);
+        unsigned sector_idx = sector_base / EFM_FLASH_SECTOR_SIZE;
         memset(ram + sector_base, 0xFF, EFM_FLASH_SECTOR_SIZE);
         memory_region_set_dirty(&s->flash, sector_base, EFM_FLASH_SECTOR_SIZE);
+        flash_overlay_record_write(s, sector_idx, 0, EFM_FLASH_SECTOR_SIZE);
         return;
     }
 
@@ -162,6 +340,9 @@ static void hc32f460_flash_write(void *opaque, hwaddr offset,
             ram[offset + i] = merged;
         }
         memory_region_set_dirty(&s->flash, offset, size);
+        unsigned sector_idx = offset / EFM_FLASH_SECTOR_SIZE;
+        unsigned byte_off = offset & (EFM_FLASH_SECTOR_SIZE - 1);
+        flash_overlay_record_write(s, sector_idx, byte_off, size);
         return;
     }
 }
@@ -2189,6 +2370,12 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                         reverts) — power-cycle
  *                                         equivalent.  World model state
  *                                         is preserved across both.
+ *   world flash show                    — list overlaid flash sectors
+ *                                         (requires -flash-overlay).
+ *   world flash reset                   — wipe the flash overlay file
+ *                                         and reload kernel image into
+ *                                         flash MR (factory-reset for
+ *                                         EFM-persisted state).
  *   world rotary <name> <value>         — set a rotary config switch:
  *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
  *      current-max <0..4>  CH3 max-charge-current step
@@ -3029,6 +3216,90 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             monitor_printf(mon,
                 "Usage: world reset [hard]\n");
         }
+    } else if (strncmp(cmd, "flash", 5) == 0 &&
+               (cmd[5] == '\0' || cmd[5] == ' ')) {
+        /*   world flash show     — list overlaid sectors
+         *   world flash reset    — wipe the overlay file and reload
+         *                          kernel into the flash MR
+         * No-op when no -flash-overlay was given. */
+        if (s->flash_overlay_fd < 0) {
+            monitor_printf(mon,
+                "flash overlay not configured (use -flash-overlay <file>)\n");
+            return;
+        }
+        const char *args = cmd + 5;
+        while (*args == ' ') args++;
+
+        if (strcmp(args, "show") == 0) {
+            unsigned count = 0;
+            monitor_printf(mon, "Flash overlay: %s\n",
+                           s->flash_overlay_path);
+            monitor_printf(mon, "Bitmap: 0x%016" PRIx64 "\n",
+                           s->flash_overlay_bitmap);
+            monitor_printf(mon, "Overlaid sectors (8 KB each):\n");
+            for (unsigned n = 0; n < FLASH_OVERLAY_NUM_SECTORS; n++) {
+                if (s->flash_overlay_bitmap & (1ULL << n)) {
+                    monitor_printf(mon,
+                        "  sector %2u  flash 0x%05x..0x%05x\n", n,
+                        n * EFM_FLASH_SECTOR_SIZE,
+                        (n + 1) * EFM_FLASH_SECTOR_SIZE - 1);
+                    count++;
+                }
+            }
+            monitor_printf(mon, "Total: %u/%u sector%s\n",
+                           count, FLASH_OVERLAY_NUM_SECTORS,
+                           count == 1 ? "" : "s");
+        } else if (strcmp(args, "reset") == 0) {
+            if (ftruncate(s->flash_overlay_fd,
+                          FLASH_OVERLAY_HEADER_SIZE) != 0) {
+                monitor_printf(mon,
+                    "flash overlay reset: ftruncate failed: %s\n",
+                    strerror(errno));
+                return;
+            }
+            s->flash_overlay_bitmap = 0;
+            if (!flash_overlay_write_header(s)) {
+                monitor_printf(mon,
+                    "flash overlay reset: header rewrite failed\n");
+                return;
+            }
+            uswb11a2_reload_kernel();
+            monitor_printf(mon,
+                "Flash overlay wiped; kernel reloaded into flash MR.\n");
+        } else if (strncmp(args, "poke", 4) == 0) {
+            /* Debug: direct byte write at <addr>.  Overwrites — does
+             * NOT model real-flash AND-merge semantics (the real EFM
+             * trap path still does, this helper deliberately doesn't).
+             * Used to exercise the overlay file without driving a
+             * full firmware EFM sequence; if you want byte 0x42 at
+             * <addr>, you get 0x42. */
+            uint32_t addr = 0;
+            uint32_t byte = 0;
+            const char *p = args + 4;
+            while (*p == ' ') p++;
+            if (sscanf(p, "%i %i", &addr, &byte) != 2 ||
+                addr >= HC32F460_FLASH_SIZE || byte > 0xFF) {
+                monitor_printf(mon,
+                    "Usage: world flash poke <addr> <byte> "
+                    "(addr < 0x80000, byte 0..0xFF)\n");
+                return;
+            }
+            uint8_t *ram = memory_region_get_ram_ptr(&s->flash);
+            uint8_t cur = ram[addr];
+            ram[addr] = (uint8_t)byte;
+            memory_region_set_dirty(&s->flash, addr, 1);
+            unsigned sector_idx = addr / EFM_FLASH_SECTOR_SIZE;
+            unsigned byte_off   = addr & (EFM_FLASH_SECTOR_SIZE - 1);
+            flash_overlay_record_write(s, sector_idx, byte_off, 1);
+            monitor_printf(mon,
+                "flash[0x%05x]: 0x%02x -> 0x%02x (sector %u%s)\n",
+                addr, cur, (uint8_t)byte, sector_idx,
+                (s->flash_overlay_bitmap & (1ULL << sector_idx))
+                    ? ", overlaid" : "");
+        } else {
+            monitor_printf(mon,
+                "Usage: world flash <show|reset|poke <addr> <byte>>\n");
+        }
     } else if (strncmp(cmd, "show", 4) == 0) {
         const char *cp_state;
         if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";
@@ -3799,6 +4070,13 @@ static void hc32f460_soc_init(Object *obj)
 
     /* World model: idle scenario (1-phase 230V, PE intact, no vehicle) */
     hc32f460_world_init(&s->world);
+
+    /* Flash overlay disabled by default; attached later by the board
+     * model (uswb11a2.c) after `load_image_targphys` if -flash-overlay
+     * was given on the command line. */
+    s->flash_overlay_fd = -1;
+    s->flash_overlay_bitmap = 0;
+    s->flash_overlay_path = NULL;
 }
 
 /* Cold reset handler — fired by qemu_system_reset_request() (used by

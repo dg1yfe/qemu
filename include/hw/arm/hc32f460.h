@@ -270,6 +270,17 @@ struct HC32F460State {
     uint32_t efm_frmc;
     uint32_t efm_fwmc;
 
+    /* Optional flash overlay (write-through file backing, attached via
+     * `-flash-overlay <path>`).  fd is -1 when no overlay is configured.
+     * `bitmap` caches the on-disk header's per-sector dirty bitmap; bit
+     * `n` set ⇔ sector `n` (8 KB) is overlaid in the file.
+     * File layout: 256-byte header (magic+version+sector_size+bitmap+
+     * reserved), then sector slots at `0x100 + n*0x2000`.  Sparse on
+     * disk — only touched sectors take space. */
+    int      flash_overlay_fd;
+    uint64_t flash_overlay_bitmap;
+    char    *flash_overlay_path;   /* for error messages only */
+
     /* USART register backing store: BRR, CR1, CR2, CR3, PR per instance */
     uint32_t usart_brr[HC32F460_NUM_USART];
     uint32_t usart_cr1[HC32F460_NUM_USART];
@@ -386,5 +397,25 @@ void hc32f460_dma_fire_btc(HC32F460State *s, int dma_unit, int channel);
  * qemu_system_reset_request() to actually trigger the reset.
  */
 void uswb11a2_request_hard_reset(void);
+
+/**
+ * Attach a flash overlay file for EFM write persistence.  Called from
+ * the board model after `load_image_targphys` has put the kernel into
+ * `s->flash`.  If the file doesn't exist, it's created with a fresh
+ * header.  If it does, the header is validated and each overlaid
+ * sector is read back over the kernel's content (so the flash MR
+ * reflects the persisted state before the vCPU starts).
+ *
+ * Returns 0 on success, -1 on fatal error (bad magic / version /
+ * sector_size / I/O failure).  The caller should abort QEMU on -1.
+ */
+int hc32f460_flash_overlay_init(HC32F460State *s, const char *path);
+
+/**
+ * Reload the kernel image into `s->flash`.  Defined in uswb11a2.c.
+ * Used by `world flash reset` to restore the flash MR to the
+ * shipped-kernel state after wiping the overlay file.
+ */
+void uswb11a2_reload_kernel(void);
 
 #endif /* HW_ARM_HC32F460_H */

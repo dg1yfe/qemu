@@ -516,6 +516,22 @@ const char *qemu_get_vm_name(void)
     return qemu_name;
 }
 
+/* Path to the optional flash-overlay file (see -flash-overlay).
+ * Stored verbatim as parsed; board code reads it via
+ * qemu_get_flash_overlay_path() after kernel load. */
+static char *g_flash_overlay_path;
+
+void qemu_set_flash_overlay_path(const char *path)
+{
+    g_free(g_flash_overlay_path);
+    g_flash_overlay_path = path ? g_strdup(path) : NULL;
+}
+
+const char *qemu_get_flash_overlay_path(void)
+{
+    return g_flash_overlay_path;
+}
+
 static void default_driver_disable(const char *driver)
 {
     int i;
@@ -3376,6 +3392,9 @@ void qemu_init(int argc, char **argv)
                 break;
             case QEMU_OPTION_meter:
                 add_device_config(DEV_METER, optarg);
+                break;
+            case QEMU_OPTION_flash_overlay:
+                qemu_set_flash_overlay_path(optarg);
                 break;
             case QEMU_OPTION_action:
                 olist = qemu_find_opts("action");

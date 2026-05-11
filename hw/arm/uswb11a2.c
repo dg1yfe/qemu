@@ -20,6 +20,7 @@
 #include "system/reset.h"
 #include "qemu/error-report.h"
 #include "qom/object.h"
+#include "system/system.h"     /* qemu_get_flash_overlay_path */
 
 /* ── Custom MachineState carrying user-settable hardware config ──
  *
@@ -234,6 +235,26 @@ void uswb11a2_request_hard_reset(void)
     g_uswb11a2_hard_reset_pending = true;
 }
 
+/* Reload the original kernel image into the flash RAM.  Used by the
+ * `world flash reset` HMP after wiping the overlay file, so the flash
+ * MR reflects the on-disk kernel immediately (without waiting for a
+ * full QEMU restart).  No-op if no kernel filename was stashed. */
+void uswb11a2_reload_kernel(void)
+{
+    HC32F460State *soc;
+    Object *obj;
+
+    if (!g_uswb11a2_kernel_filename) {
+        return;
+    }
+    obj = object_resolve_path_type("", TYPE_HC32F460_SOC, NULL);
+    if (!obj) {
+        return;
+    }
+    soc = HC32F460_SOC(obj);
+    uswb11a2_load_flash(soc, g_uswb11a2_kernel_filename);
+}
+
 /* Board-level reset hook (registered alongside the CPU reset).  On a
  * normal reset this is a no-op — RAM and flash persist across the
  * NVIC-style soft reset, matching real silicon.  On a hard reset
@@ -310,6 +331,17 @@ static void uswb11a2_init(MachineState *machine)
         g_free(g_uswb11a2_kernel_filename);
         g_uswb11a2_kernel_filename = g_strdup(machine->kernel_filename);
         uswb11a2_load_flash(soc, g_uswb11a2_kernel_filename);
+    }
+
+    /* If -flash-overlay was given, open/create the overlay file and
+     * apply any persisted sectors over the just-loaded kernel before
+     * the vCPU starts.  Fatal on a corrupt overlay header. */
+    {
+        const char *overlay_path = qemu_get_flash_overlay_path();
+        if (overlay_path &&
+            hc32f460_flash_overlay_init(soc, overlay_path) != 0) {
+            exit(1);
+        }
     }
 
     /* Register CPU reset handler (same role as armv7m_load_kernel's
