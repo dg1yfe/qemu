@@ -346,10 +346,19 @@ struct HC32F460State {
     CharFrontend usart2_chr;
     QEMUTimer   *usart2_tx_timer;   /* fires USART2_TI a tick after TDR write */
 
+    /* USART3 chardev frontend (Modbus RTU debug bus, attached via
+     * `-debug <dev>`).  Bidirectional: RX bytes pulse EVT_SRC_USART3_RI
+     * so `isr_debug_usart3_rxne` runs; firmware TX bytes are forwarded
+     * to the backend.  Firmware speaks Modbus RTU FC03/FC10 here —
+     * see AGENTS.md "Modbus FC03 Read Holding Registers" for the
+     * register map. */
+    CharFrontend usart3_chr;
+    QEMUTimer   *usart3_tx_timer;   /* fires USART3_TI via AOS after TDR write */
+
     /* Per-USART RX FIFO.  Sized for one full Gate485 frame (11 bytes)
-     * plus headroom; bytes drain via USART_RDR reads.  USART1 (Gate485)
-     * and USART2 (Net485) are wired to chardevs; the other slots'
-     * queues stay empty. */
+     * plus headroom; bytes drain via USART_RDR reads.  USART1
+     * (Gate485), USART2 (Net485), and USART3 (Modbus debug) are wired
+     * to chardevs; USART4 is TX-only. */
     uint8_t  usart_rx_buf[HC32F460_NUM_USART][32];
     uint8_t  usart_rx_head[HC32F460_NUM_USART];
     uint8_t  usart_rx_tail[HC32F460_NUM_USART];

@@ -1285,6 +1285,7 @@ static void dwin_log_byte(uint8_t b)
 #define EVT_SRC_USART1_TI   280
 #define EVT_SRC_USART2_RI   284     /* USART2 receive (RXNE) — Net485 RX */
 #define EVT_SRC_USART2_TI   285
+#define EVT_SRC_USART3_RI   289     /* USART3 receive (RXNE) — Modbus debug RX */
 #define EVT_SRC_USART3_TI   290
 #define EVT_SRC_USART4_TI   295
 #define EVT_SRC_TMRA_1_OVF  256
@@ -1364,6 +1365,16 @@ static void hc32f460_usart2_tx_complete(void *opaque)
     hc32f460_intc_set_source_level(s, EVT_SRC_USART2_TI, 0);
 }
 
+/* USART3 (Modbus debug) byte-on-wire timer.  TX is DMA-driven by
+ * `modbus_send_response_dma`, so fire EVT_SRC_USART3_TI through AOS
+ * like USART4 does — AOS routes the event to whatever DMA channel
+ * the firmware configured for USART3 TX. */
+static void hc32f460_usart3_tx_complete(void *opaque)
+{
+    HC32F460State *s = opaque;
+    hc32f460_aos_notify(s, EVT_SRC_USART3_TI);
+}
+
 /* ── Per-USART RX FIFO + chardev plumbing ─────────────────────────
  *
  * Currently wired only for USART1 (the Gate485 smart-meter bus); the
@@ -1375,12 +1386,13 @@ static void hc32f460_usart2_tx_complete(void *opaque)
  */
 static int usart_rx_event_id(int idx)
 {
-    /* USART1 (Gate485) and USART2 (Net485) are wired to chardevs.
-     * Other slots return -1 (unrouted) so chardev callbacks would
-     * no-op for them. */
+    /* USART1 (Gate485), USART2 (Net485), USART3 (Modbus debug) are
+     * wired to chardevs.  USART4 (DWIN) is TX-only.  Unrouted slots
+     * return -1 so chardev callbacks would no-op for them. */
     switch (idx) {
     case 0: return EVT_SRC_USART1_RI;
     case 1: return EVT_SRC_USART2_RI;
+    case 2: return EVT_SRC_USART3_RI;
     default: return -1;
     }
 }
@@ -1447,6 +1459,19 @@ static void hc32f460_usart2_chr_receive(void *opaque, const uint8_t *buf, int si
     usart_rx_enqueue(s, 1, buf, size);
 }
 
+static int hc32f460_usart3_chr_can_receive(void *opaque)
+{
+    HC32F460State *s = opaque;
+    unsigned cap = sizeof(s->usart_rx_buf[2]);
+    return cap - usart_rx_queue_count(s, 2);
+}
+
+static void hc32f460_usart3_chr_receive(void *opaque, const uint8_t *buf, int size)
+{
+    HC32F460State *s = opaque;
+    usart_rx_enqueue(s, 2, buf, size);
+}
+
 static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
 {
     USARTOpaque *u = opaque;
@@ -1465,6 +1490,8 @@ static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
          * Both USART2 (Net485) and USART4 (DWIN) have their own
          * byte-time timers; the other two USARTs always report ready. */
         if (idx == 1 && timer_pending(s->usart2_tx_timer)) {
+            sr = USART_SR_TXE;
+        } else if (idx == 2 && timer_pending(s->usart3_tx_timer)) {
             sr = USART_SR_TXE;
         } else if (idx == 3 && timer_pending(s->usart4_tx_timer)) {
             sr = USART_SR_TXE;
@@ -1609,6 +1636,19 @@ static void hc32f460_usart_write(void *opaque, hwaddr offset,
             timer_mod(s->usart2_tx_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       (int64_t)usart_byte_on_wire_ns(s, 1));
+        } else if (idx == 2) {
+            /* USART3 = Modbus debug.  TX is DMA-driven (the firmware
+             * sets up DMA + AOS to chain bytes).  Forward each byte
+             * to the attached `-debug` chardev so host scripts can
+             * issue FC03/FC10 requests and read the firmware's
+             * responses.  Schedule a one-byte-time AOS USART3_TI
+             * notify so the next DMA cycle pumps the following byte. */
+            if (qemu_chr_fe_backend_connected(&s->usart3_chr)) {
+                qemu_chr_fe_write_all(&s->usart3_chr, &byte, 1);
+            }
+            timer_mod(s->usart3_tx_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)usart_byte_on_wire_ns(s, 2));
         } else {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "USART%d TX: 0x%02X '%c'\n",
@@ -4504,6 +4544,25 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
         }
     }
 
+    /* Connect USART3 to the named "debug" chardev (Modbus RTU debug
+     * bus, bidirectional).  Attach with `-debug <dev>`.  RX bytes
+     * pulse EVT_SRC_USART3_RI so `isr_debug_usart3_rxne` runs and
+     * feeds bytes into the firmware's Modbus framer; firmware TX
+     * (DMA-driven by `modbus_send_response_dma`) is forwarded back
+     * through the TDR write hook.  Lets host scripts issue FC03
+     * register reads / FC10 writes against the firmware. */
+    {
+        Chardev *chr = qemu_chr_find("debug");
+        if (chr) {
+            qemu_chr_fe_init(&s->usart3_chr, chr, &error_abort);
+            qemu_chr_fe_set_handlers(&s->usart3_chr,
+                                     hc32f460_usart3_chr_can_receive,
+                                     hc32f460_usart3_chr_receive,
+                                     NULL, NULL,
+                                     s, NULL, true);
+        }
+    }
+
     /* USART4 TX-complete timer (models byte-on-wire time) */
     s->usart4_tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                       hc32f460_usart4_tx_complete, s);
@@ -4511,6 +4570,10 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     /* USART2 TX-complete timer (Net485 — fires TI to clock the next byte) */
     s->usart2_tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                       hc32f460_usart2_tx_complete, s);
+
+    /* USART3 TX-complete timer (Modbus debug — fires TI via AOS for DMA) */
+    s->usart3_tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                      hc32f460_usart3_tx_complete, s);
 
     /* Zero-crossing timer (async to ADC sampling, models Timer6 capture) */
     s->zc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,

@@ -4695,6 +4695,15 @@ DEF("net485", HAS_ARG, QEMU_OPTION_net485, \
     "                peer, or its --mode hub to bridge multiple\n"
     "                QEMU instances on one virtual bus.\n",
     QEMU_ARCH_ALL)
+DEF("debug", HAS_ARG, QEMU_OPTION_debug, \
+    "-debug dev      attach a Modbus RTU debug backend to char\n"
+    "                device 'dev' (uswb11a2 machine, USART3,\n"
+    "                bidirectional, 9600 8N1).  Lets host scripts\n"
+    "                issue FC03/FC10 requests against the firmware's\n"
+    "                Modbus register map (see AGENTS.md \"Modbus FC03\n"
+    "                Read Holding Registers\").  Same <dev> syntax\n"
+    "                as -serial.\n",
+    QEMU_ARCH_ALL)
 DEF("flash-overlay", HAS_ARG, QEMU_OPTION_flash_overlay, \
     "-flash-overlay file\n"
     "                persist EFM writes (program/erase) to <file>.\n"
