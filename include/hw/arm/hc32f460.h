@@ -189,6 +189,14 @@ typedef struct {
     /* PE conductor continuity */
     bool pe_intact;
 
+    /* NTC housing temperature (°C).  Drives ADC1 DR6, which the
+     * firmware's adc_ntc_to_temp_degC (@ flash 0x...) converts back
+     * to °C via its embedded lookup table at flash 0x2663C/0x2665C.
+     * Default 25 °C — well inside the [-25 … 70] non-error band.
+     * temperature_monitor (@ flash 0x...) raises ERROR 1 if the
+     * 32-sample moving average is > 75 °C or ≤ -30 °C for 3 s. */
+    double temperature_c;
+
     /* Control Pilot voltage (V) — determines IEC 61851 state:
      *   12V = State A (no vehicle)
      *    9V = State B (vehicle connected)

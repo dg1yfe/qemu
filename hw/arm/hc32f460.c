@@ -2212,6 +2212,10 @@ static const MemoryRegionOps hc32f460_adc_ops = {
 /* ADC DR register offset from ADC base (DR0 at 0x50, 16-bit stride) */
 #define ADC_DR_OFFSET           0x50
 
+/* Forward declaration: NTC °C → raw mapping (defined below near
+ * world_voltage_raw / world_current_raw alongside the ADC table). */
+static uint16_t world_temp_to_adc_raw(double temp_c);
+
 /* Timer6 Unit 2 capture clock: PCLK0 / 256 = 156250 Hz (firmware constant).
  * The firmware uses hardcoded 15,625,000 (centihz) = 156,250 Hz as Timer6
  * capture clock in its zero-crossing frequency calculation. */
@@ -2253,6 +2257,8 @@ static void hc32f460_world_init(WorldModelState *w)
     w->i_rms = 0.0;
     w->pe_intact = true;
     w->cp_voltage = 12.0;  /* State A: no vehicle connected */
+    w->temperature_c = 25.0;  /* Room temperature — safely below the
+                               * 75 °C error threshold and above -30 °C */
 
     /* Zero-crossing state */
     w->prev_v_l1_raw = WORLD_ADC_MIDPOINT;
@@ -2331,6 +2337,15 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  * Usage from QEMU monitor:
  *   world voltage <l1> [<l2>] [<l3>]   — set mains voltage (V RMS)
  *   world current <amps>                — set charging current (A RMS)
+ *   world temp [<degC>]                 — set NTC housing temperature
+ *                                         (no arg: print current).
+ *                                         Drives ADC1 DR6 → firmware's
+ *                                         temperature_monitor.  Raises
+ *                                         ERROR 1 after 3s when avg
+ *                                         exceeds 75 °C or ≤ -30 °C.
+ *                                         Only the firmware-monitored
+ *                                         NTC is modeled — the second
+ *                                         physical NTC is hardware-only.
  *   world pe on|off                     — set PE conductor state
  *   world connect                       — vehicle connects (CP→9V, State B)
  *   world disconnect                    — vehicle disconnects (CP→12V, State A)
@@ -2479,6 +2494,42 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         }
         w->i_rms = amps;
         monitor_printf(mon, "Current: %.1f A\n", w->i_rms);
+    } else if (strncmp(cmd, "temp", 4) == 0 &&
+               (cmd[4] == '\0' || cmd[4] == ' ')) {
+        /* `world temp <degC>` — drive the NTC ADC channel so the
+         * firmware's temperature_monitor sees the requested housing
+         * temperature.  No second arg: print the current setting.
+         *
+         * Hardware note: the wallbox PCB has two physical NTCs but
+         * the firmware only reads one (ADC1 DR6 → g_temp_adc_raw via
+         * the DMA fan-out at adc_dma_transfer_complete).  The other
+         * NTC is hardware-only (thermal cutoff in the contactor or
+         * PSU primary) and can't be modeled at the MCU level. */
+        const char *args = cmd + 4;
+        while (*args == ' ') args++;
+        if (*args == '\0') {
+            uint16_t raw = world_temp_to_adc_raw(w->temperature_c);
+            monitor_printf(mon, "Housing temperature: %.1f °C (NTC raw 0x%03x)\n",
+                           w->temperature_c, raw);
+            return;
+        }
+        double degc;
+        if (sscanf(args, "%lf", &degc) != 1) {
+            monitor_printf(mon, "Usage: world temp <degC>\n");
+            return;
+        }
+        if (degc < -50.0 || degc > 150.0) {
+            monitor_printf(mon,
+                "Refusing °C outside the firmware NTC table's [-30..105] "
+                "range with sane margin (got %.1f)\n", degc);
+            return;
+        }
+        w->temperature_c = degc;
+        uint16_t raw = world_temp_to_adc_raw(degc);
+        monitor_printf(mon, "Housing temperature: %.1f °C (NTC raw 0x%03x)\n",
+                       degc, raw);
+        monitor_printf(mon, "  Firmware will raise ERROR 1 after 3s "
+                       "if average is > 75 °C or ≤ -30 °C.\n");
     } else if (strncmp(cmd, "pe ", 3) == 0 ||
                (strcmp(cmd, "pe") == 0)) {
         const char *args = cmd + 2;
@@ -3312,6 +3363,9 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         monitor_printf(mon, "  Current: %.1f A\n", w->i_rms);
         monitor_printf(mon, "  PE: %s\n", w->pe_intact ? "intact" : "broken");
         monitor_printf(mon, "  CP: %.1fV — %s\n", w->cp_voltage, cp_state);
+        monitor_printf(mon, "  Temperature: %.1f °C (NTC raw 0x%03x)\n",
+                       w->temperature_c,
+                       world_temp_to_adc_raw(w->temperature_c));
         monitor_printf(mon, "  Phase: %.3f rad (50 Hz)\n", w->phase);
         monitor_printf(mon, "  Rotary: node=%d current-max=%d meter=%d%d role=%s\n",
                        w->rotary_node_id, w->rotary_current_step,
@@ -3319,8 +3373,8 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                        w->rotary_role_slave ? "slave" : "master");
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
-        monitor_printf(mon, "Usage: world voltage|current|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset\n");
+        monitor_printf(mon, "Usage: world voltage|current|temp|pe|"
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset|flash\n");
     }
 }
 
@@ -3342,6 +3396,45 @@ static inline int world_current_raw(double i_rms, double phase, double phase_off
     double i_peak = i_rms * WORLD_SQRT2;
     double i_inst = i_peak * sin(phase + phase_offset);
     return (int)(WORLD_ADC_MIDPOINT + i_inst / WORLD_CURRENT_SCALE);
+}
+
+/* NTC raw-ADC ↔ °C table — verbatim from firmware flash 0x2663C
+ * (raw u16) / 0x2665C (degC float).  Indexed from cold to hot:
+ * raw values descend, °C values ascend.  Used by the firmware's
+ * adc_ntc_to_temp_degC for forward lookup; we use it for the
+ * inverse here so a °C set via `world temp` round-trips cleanly
+ * through the firmware's averaging + threshold logic. */
+static const struct { uint16_t raw; double degc; } world_ntc_table[] = {
+    { 3685, -30.0 }, { 3401, -20.0 }, { 3012, -10.0 }, { 2543,   0.0 },
+    { 2045,  10.0 }, { 1575,  20.0 }, { 1176,  30.0 }, {  860,  40.0 },
+    {  623,  50.0 }, {  451,  60.0 }, {  327,  70.0 }, {  240,  80.0 },
+    {  177,  90.0 }, {  132, 100.0 }, {  115, 105.0 },
+};
+
+#define WORLD_NTC_TABLE_SIZE \
+    (sizeof(world_ntc_table) / sizeof(world_ntc_table[0]))
+
+/* Map °C → 12-bit raw ADC value via inverse linear interpolation on
+ * the firmware's NTC table.  Clamps to the table endpoints. */
+static uint16_t world_temp_to_adc_raw(double temp_c)
+{
+    if (temp_c <= world_ntc_table[0].degc) {
+        return world_ntc_table[0].raw;
+    }
+    for (unsigned i = 1; i < WORLD_NTC_TABLE_SIZE; i++) {
+        if (temp_c <= world_ntc_table[i].degc) {
+            const double t0 = world_ntc_table[i - 1].degc;
+            const double t1 = world_ntc_table[i].degc;
+            const double r0 = world_ntc_table[i - 1].raw;
+            const double r1 = world_ntc_table[i].raw;
+            double frac = (temp_c - t0) / (t1 - t0);
+            double raw  = r0 + frac * (r1 - r0);
+            if (raw < 0)     raw = 0;
+            if (raw > 65535) raw = 65535;
+            return (uint16_t)raw;
+        }
+    }
+    return world_ntc_table[WORLD_NTC_TABLE_SIZE - 1].raw;
 }
 
 /**
@@ -3388,7 +3481,7 @@ static void hc32f460_world_generate_sample(HC32F460State *s)
     uint16_t i_l3 = (uint16_t)world_current_raw(i_eff, w->phase, WORLD_PHASE_L3);
 
     uint16_t pe_raw = w->pe_intact ? WORLD_PE_RAW_INTACT : 0;
-    uint16_t temp = WORLD_ADC_MIDPOINT;
+    uint16_t temp = world_temp_to_adc_raw(w->temperature_c);
     uint16_t dc0 = 0;
 
     /* CP pilot voltage → ADC2 DR6.
