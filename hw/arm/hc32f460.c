@@ -1297,6 +1297,51 @@ static void dwin_log_byte(uint8_t b)
 #define EVT_SRC_ADC2_EOCA   452
 
 /*
+ * Byte-on-wire time in nanoseconds for the USART at index `idx`,
+ * computed at TX time from the firmware's current BRR + CR1.OVER8 +
+ * PR.PSC against the DDL formula
+ *   B = (PCLK1 / PSC) × (128 + DIV_F) /
+ *       (8 × (2 − OVER8) × (DIV_I + 1) × 256)
+ * with byte time = 10 bits / B (8N1 framing).
+ *
+ * Previously USART2 had a flat 2 µs delay and USART4 a constant
+ * USART4_BYTE_NS — both effectively decoupled from the firmware's
+ * actual baud.  Reading the live registers makes the model track
+ * any runtime reconfig and faithfully paces TX at the wire rate
+ * (Net485 ≈ 2.08 ms/byte at 4 800, DWIN ≈ 173.6 µs/byte at 57 600).
+ */
+static uint64_t usart_byte_on_wire_ns(HC32F460State *s, int idx)
+{
+    static const uint32_t psc_div[4] = { 1, 4, 16, 64 };
+
+    uint32_t brr  = s->usart_brr[idx];
+    uint32_t cr1  = s->usart_cr1[idx];
+    uint32_t pr   = s->usart_pr[idx];
+
+    uint32_t div_int  = (brr >> 8) & 0xFF;
+    uint32_t div_frac = brr & 0x7F;
+    uint32_t over8    = (cr1 >> 15) & 1u;
+    uint32_t psc      = psc_div[pr & 0x3];
+
+    /* Pre-config safety: before the firmware writes BRR/PR the
+     * computation is meaningless.  Fall back to 1 µs so the timer
+     * still fires promptly — TX before init is a firmware bug we
+     * shouldn't compound by stalling forever. */
+    if (div_int == 0 && div_frac == 0) {
+        return 1000;
+    }
+
+    uint64_t c     = (uint64_t)HC32F460_PCLK1_FRQ / psc;
+    uint64_t numer = c * (128 + div_frac);
+    uint64_t denom = 8ull * (2 - over8) * (div_int + 1) * 256;
+    uint64_t baud  = numer / denom;
+    if (baud == 0) {
+        return 1000;
+    }
+    return 10ull * 1000000000ull / baud;   /* 10 bits per 8N1 byte */
+}
+
+/*
  * USART4 TX timer callback — fires after one byte has been transmitted
  * on the wire.  Signals USART4_TI (TX buffer empty) through AOS, which
  * routes it to whatever DMA channel the firmware configured.
@@ -1318,19 +1363,6 @@ static void hc32f460_usart2_tx_complete(void *opaque)
     hc32f460_intc_set_source_level(s, EVT_SRC_USART2_TI, 1);
     hc32f460_intc_set_source_level(s, EVT_SRC_USART2_TI, 0);
 }
-
-/*
- * Byte-on-wire time in nanoseconds for USART4 (DWIN display).
- *
- * Verified against the firmware's actual config (BRR=0x55FD,
- * CR1.OVER8=1, PR.PSC=0 → ÷1 prescaler with PCLK1=40 MHz):
- *   B = 40e6 × (128 + 125) / (8 × 1 × 86 × 256) ≈ 57 461 baud
- * which is the standard 57 600 rate within 0.25 %.  At 10 bits per
- * 8N1 byte, one byte takes ≈ 173.6 µs.  (Earlier this constant was
- * set for 115 200 baud on the assumption that DWIN T5L's default
- * rate applied — actual firmware programmes the slower rate.)
- */
-#define USART4_BYTE_NS  173611  /* 57600 baud, 10 bits (8N1) */
 
 /* ── Per-USART RX FIFO + chardev plumbing ─────────────────────────
  *
@@ -1424,9 +1456,18 @@ static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
     switch (offset) {
     case USART_SR: {
         uint64_t sr = USART_SR_TXE | USART_SR_TC;
-        /* USART4: TC is cleared while TX timer is running */
-        if (idx == 3 && timer_pending(s->usart4_tx_timer)) {
-            sr = USART_SR_TXE;  /* buffer empty but TX not complete */
+        /* TC is cleared while the byte-on-wire timer is running —
+         * mirrors hardware behaviour where TC stays low until the
+         * shift register fully empties.  TXE stays high because our
+         * model collapses TDR + shift-register into one slot (we
+         * push to the chardev synchronously inside the TDR write
+         * handler, so by SR-read time TDR is already 'empty').
+         * Both USART2 (Net485) and USART4 (DWIN) have their own
+         * byte-time timers; the other two USARTs always report ready. */
+        if (idx == 1 && timer_pending(s->usart2_tx_timer)) {
+            sr = USART_SR_TXE;
+        } else if (idx == 3 && timer_pending(s->usart4_tx_timer)) {
+            sr = USART_SR_TXE;
         }
         if (!usart_rx_queue_empty(s, idx)) {
             sr |= USART_SR_RXNE;
@@ -1531,11 +1572,14 @@ static void hc32f460_usart_write(void *opaque, hwaddr offset,
             } else if (s->usart4_pty_fd >= 0) {
                 write(s->usart4_pty_fd, &byte, 1);
             }
-            /* Schedule TX-complete after one byte transmission time.
-             * The callback triggers DMA2 ch3 (USART4 TC → AOS → DMA),
-             * which writes the next byte to TDR, restarting the cycle. */
+            /* Schedule TX-complete after one byte transmission time
+             * computed from the firmware's current BRR/CR1/PR.  The
+             * callback triggers DMA2 ch3 (USART4 TC → AOS → DMA),
+             * which writes the next byte to TDR, restarting the
+             * cycle. */
             int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-            timer_mod(s->usart4_tx_timer, now + USART4_BYTE_NS);
+            timer_mod(s->usart4_tx_timer,
+                      now + (int64_t)usart_byte_on_wire_ns(s, 3));
         } else if (idx == 1) {
             /* USART2 = Net485.  Push every TDR byte to the attached
              * chardev so a host-side peer (net485_emitter.py) or a
@@ -1543,22 +1587,24 @@ static void hc32f460_usart_write(void *opaque, hwaddr offset,
              * firmware is sending.  Schedule a deferred TI pulse so
              * the firmware's TXE byte pump (`isr_net485_txe`) runs
              * on a fresh CPU cycle — pulsing TI synchronously inside
-             * this handler causes NVIC edge races.
+             * this handler causes NVIC edge races.  The delay is one
+             * byte-on-wire time computed from the firmware's BRR;
+             * for Net485 (4 800 baud, 10 bits/byte) that's ≈ 2.08 ms,
+             * giving the model proper wire-rate pacing so a 12-byte
+             * Net485 burst takes ≈ 25 ms instead of completing in a
+             * single virtual instant.
              *
-             * Note on PTY backends: each Net485 poll is a burst of
-             * ~12 bytes (1 sync + 11-byte frame) emitted in tight
-             * virtual time.  macOS PTYs have ~1–4 KB kernel buffers
-             * and can drop bytes if the reader doesn't drain fast
-             * enough.  For full-fidelity capture (especially for the
+             * Note on PTY backends: macOS PTYs have ~1–4 KB kernel
+             * buffers and can drop bytes if the reader doesn't drain
+             * fast enough.  For full-fidelity capture (especially the
              * multi-QEMU hub bridge), prefer `-net485 unix:/path`
-             * over `-net485 pty` — Unix sockets have multi-MB
-             * buffers and lose nothing under realistic loads. */
+             * over `-net485 pty`. */
             if (qemu_chr_fe_backend_connected(&s->usart2_chr)) {
                 qemu_chr_fe_write_all(&s->usart2_chr, &byte, 1);
             }
-            /* ~one bit-time at 460800 baud = 2.17 µs */
             timer_mod(s->usart2_tx_timer,
-                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000);
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)usart_byte_on_wire_ns(s, 1));
         } else {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "USART%d TX: 0x%02X '%c'\n",
