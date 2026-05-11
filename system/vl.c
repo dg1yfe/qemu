@@ -1285,6 +1285,7 @@ struct device_config {
         DEV_DEBUGCON,  /* -debugcon */
         DEV_GDB,       /* -gdb, -s */
         DEV_SCLP,      /* s390 sclp */
+        DEV_METER,     /* -meter         */
     } type;
     const char *cmdline;
     Location loc;
@@ -1476,6 +1477,28 @@ static bool serial_parse(const char *devname, Error **errp)
         }
     }
     num_serial_hds++;
+    return true;
+}
+
+/*
+ * -meter <dev>  parsed identically to -serial except the resulting
+ * chardev is registered with the well-known label "meter" so machine
+ * code can pick it up via qemu_chr_find("meter").  Currently used by
+ * the uswb11a2 machine to expose USART2 (the Gate485 smart-meter
+ * bus).  Only one instance is meaningful, but if specified multiple
+ * times subsequent invocations overwrite the previous registration
+ * with no warning — match the simple semantics of -serial.
+ */
+static bool meter_parse(const char *devname, Error **errp)
+{
+    if (strcmp(devname, "none") == 0) {
+        return true;
+    }
+    if (!qemu_chr_new_mux_mon("meter", devname, NULL)) {
+        error_setg(errp, "could not connect smart-meter device to "
+                   "character backend '%s'", devname);
+        return false;
+    }
     return true;
 }
 
@@ -2111,6 +2134,7 @@ static void qemu_create_late_backends(void)
                       mon_init_func, NULL, &error_fatal);
 
     foreach_device_config_or_exit(DEV_SERIAL, serial_parse);
+    foreach_device_config_or_exit(DEV_METER, meter_parse);
     foreach_device_config_or_exit(DEV_PARALLEL, parallel_parse);
     foreach_device_config_or_exit(DEV_DEBUGCON, debugcon_parse);
 
@@ -3349,6 +3373,9 @@ void qemu_init(int argc, char **argv)
                 if (strncmp(optarg, "mon:", 4) == 0) {
                     default_monitor = 0;
                 }
+                break;
+            case QEMU_OPTION_meter:
+                add_device_config(DEV_METER, optarg);
                 break;
             case QEMU_OPTION_action:
                 olist = qemu_find_opts("action");

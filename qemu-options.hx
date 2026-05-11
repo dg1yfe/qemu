@@ -4681,6 +4681,12 @@ ERST
 DEF("serial", HAS_ARG, QEMU_OPTION_serial, \
     "-serial dev     redirect the serial port to char device 'dev'\n",
     QEMU_ARCH_ALL)
+DEF("meter", HAS_ARG, QEMU_OPTION_meter, \
+    "-meter dev      attach a Gate485 smart-meter backend to char\n"
+    "                device 'dev' (uswb11a2 machine, USART2).  Same\n"
+    "                <dev> syntax as -serial (pty, /dev/ttyXX,\n"
+    "                tcp:..., null, ...).  See tools/gate485_emitter.py.\n",
+    QEMU_ARCH_ALL)
 SRST
 ``-serial dev``
     Redirect the virtual serial port to host character device dev. The

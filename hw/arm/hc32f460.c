@@ -3990,13 +3990,14 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
         }
     }
 
-    /* Connect USART2 to second serial chardev (Gate485 smart-meter
-     * bus, RX-only — TX bytes from the firmware are still logged via
-     * hc32f460_usart_write).  Boot with `-serial pty -serial pty` to
-     * get a PTY for each, then run tools/gate485_emitter.py against
-     * the second PTY to inject smart-meter frames. */
+    /* Connect USART2 to the named "meter" chardev (Gate485 smart-meter
+     * bus).  Attach with `-chardev pty,id=meter` or any other QEMU
+     * chardev — see tools/gate485_emitter.py for a host-side frame
+     * pump.  Keeping it separate from `-serial` (which is the DWIN
+     * display path on USART4) means the two backends can't be mixed
+     * up by command-line position. */
     {
-        Chardev *chr = serial_hd(1);
+        Chardev *chr = qemu_chr_find("meter");
         if (chr) {
             qemu_chr_fe_init(&s->usart2_chr, chr, &error_abort);
             qemu_chr_fe_set_handlers(&s->usart2_chr,
