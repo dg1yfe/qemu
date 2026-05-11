@@ -1542,22 +1542,18 @@ static void hc32f460_usart_write(void *opaque, hwaddr offset,
              * on a fresh CPU cycle — pulsing TI synchronously inside
              * this handler causes NVIC edge races.
              *
-             * Known fidelity gap: the firmware emits 11-byte frames
-             * (`5A A5 07 NODE_H NODE_L PAYLOAD_LEN P0 P1 CRC_L CRC_H 30`)
-             * but the model captures only 10/frame on the chardev —
-             * one byte is dropped per polling cycle.  The cause is
-             * the simplified TXE/TC model (always-ready SR) combined
-             * with the deferred TI: the firmware writes the first
-             * byte then doesn't wait for TXE to clear, so the
-             * downstream ISR pump skips one iteration.  Workable for
-             * single-box testing (emitter writes are byte-perfect)
-             * and unidirectional probes; multi-QEMU bridging will
-             * see this loss on both sides — file it as a follow-up
-             * if bidirectional fidelity becomes critical. */
+             * Note on PTY backends: each Net485 poll is a burst of
+             * ~12 bytes (1 sync + 11-byte frame) emitted in tight
+             * virtual time.  macOS PTYs have ~1–4 KB kernel buffers
+             * and can drop bytes if the reader doesn't drain fast
+             * enough.  For full-fidelity capture (especially for the
+             * multi-QEMU hub bridge), prefer `-net485 unix:/path`
+             * over `-net485 pty` — Unix sockets have multi-MB
+             * buffers and lose nothing under realistic loads. */
             if (qemu_chr_fe_backend_connected(&s->usart2_chr)) {
                 qemu_chr_fe_write_all(&s->usart2_chr, &byte, 1);
             }
-            /* ~one bit-time at 460800 baud = 2.17µs */
+            /* ~one bit-time at 460800 baud = 2.17 µs */
             timer_mod(s->usart2_tx_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000);
         } else {
