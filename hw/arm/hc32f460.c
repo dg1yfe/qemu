@@ -1100,8 +1100,9 @@ static void dwin_log_byte(uint8_t b)
 }
 
 /* HC32F460 event source IDs (from en_event_src_t in DDL) */
+#define EVT_SRC_USART1_RI   279     /* USART1 receive (RXNE) — Gate485 RX */
 #define EVT_SRC_USART1_TI   280
-#define EVT_SRC_USART2_RI   284     /* USART2 receive (RXNE) — Gate485 RX */
+#define EVT_SRC_USART2_RI   284     /* USART2 receive (RXNE) — Net485 RX */
 #define EVT_SRC_USART2_TI   285
 #define EVT_SRC_USART3_TI   290
 #define EVT_SRC_USART4_TI   295
@@ -1137,7 +1138,7 @@ static void hc32f460_usart4_tx_complete(void *opaque)
 
 /* ── Per-USART RX FIFO + chardev plumbing ─────────────────────────
  *
- * Currently wired only for USART2 (the Gate485 smart-meter bus); the
+ * Currently wired only for USART1 (the Gate485 smart-meter bus); the
  * other USART slots have empty queues and no chardev callbacks.  When
  * a chardev byte arrives we enqueue it, set USART_SR.RXNE, and pulse
  * the RX-IRQ event source for that USART so any firmware that's
@@ -1146,9 +1147,9 @@ static void hc32f460_usart4_tx_complete(void *opaque)
  */
 static int usart_rx_event_id(int idx)
 {
-    /* Only USART2 RX is wired right now.  Other slots return -1
+    /* Only USART1 RX is wired right now.  Other slots return -1
      * (unrouted) so the chardev callbacks are a no-op for them. */
-    return idx == 1 ? EVT_SRC_USART2_RI : -1;
+    return idx == 0 ? EVT_SRC_USART1_RI : -1;
 }
 
 static bool usart_rx_queue_empty(HC32F460State *s, int idx)
@@ -1187,17 +1188,17 @@ static void usart_rx_enqueue(HC32F460State *s, int idx,
     }
 }
 
-static int hc32f460_usart2_chr_can_receive(void *opaque)
+static int hc32f460_usart1_chr_can_receive(void *opaque)
 {
     HC32F460State *s = opaque;
-    unsigned cap = sizeof(s->usart_rx_buf[1]);
-    return cap - usart_rx_queue_count(s, 1);
+    unsigned cap = sizeof(s->usart_rx_buf[0]);
+    return cap - usart_rx_queue_count(s, 0);
 }
 
-static void hc32f460_usart2_chr_receive(void *opaque, const uint8_t *buf, int size)
+static void hc32f460_usart1_chr_receive(void *opaque, const uint8_t *buf, int size)
 {
     HC32F460State *s = opaque;
-    usart_rx_enqueue(s, 1, buf, size);
+    usart_rx_enqueue(s, 0, buf, size);
 }
 
 static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
@@ -3990,7 +3991,7 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
         }
     }
 
-    /* Connect USART2 to the named "meter" chardev (Gate485 smart-meter
+    /* Connect USART1 to the named "meter" chardev (Gate485 smart-meter
      * bus).  Attach with `-chardev pty,id=meter` or any other QEMU
      * chardev — see tools/gate485_emitter.py for a host-side frame
      * pump.  Keeping it separate from `-serial` (which is the DWIN
@@ -3999,10 +4000,10 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     {
         Chardev *chr = qemu_chr_find("meter");
         if (chr) {
-            qemu_chr_fe_init(&s->usart2_chr, chr, &error_abort);
-            qemu_chr_fe_set_handlers(&s->usart2_chr,
-                                     hc32f460_usart2_chr_can_receive,
-                                     hc32f460_usart2_chr_receive,
+            qemu_chr_fe_init(&s->usart1_chr, chr, &error_abort);
+            qemu_chr_fe_set_handlers(&s->usart1_chr,
+                                     hc32f460_usart1_chr_can_receive,
+                                     hc32f460_usart1_chr_receive,
                                      NULL, NULL,
                                      s, NULL, true);
         }

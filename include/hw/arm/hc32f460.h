@@ -286,17 +286,20 @@ struct HC32F460State {
     /* USART4 TX completion timer — models byte-on-wire time */
     QEMUTimer *usart4_tx_timer;
 
-    /* USART2 chardev frontend (Gate485 smart-meter bus, attached via
-     * `-chardev ...,id=meter`).
-     * The wallbox firmware reads USART2 RX byte-by-byte from RXNE IRQ
-     * (isr_usart2_rxne @ flash 0x20FEC, INTC source 0x11C / NVIC slot
-     * 16) into a 128-byte ringbuffer at 0x2000DE24, which gate485_task
-     * @ 0x19780 then frame-parses. */
-    CharFrontend usart2_chr;
+    /* USART1 chardev frontend (Gate485 smart-meter bus, attached via
+     * `-meter <dev>`).
+     * The wallbox firmware reads USART1 RX byte-by-byte from RXNE IRQ
+     * (mislabeled `isr_usart3_rxne` in Ghidra @ flash 0x20EEC; the
+     * peripheral base it reads is 0x4001D000 = USART1) into the
+     * Gate485 RX ringbuffer at 0x2000E0CC, which gate485_task @
+     * 0x19780 then frame-parses.  AGENTS.md previously claimed
+     * Gate485 lived on USART2 — that was wrong; USART2 (0x4001D400)
+     * is Net485 (master/slave). */
+    CharFrontend usart1_chr;
 
     /* Per-USART RX FIFO.  Sized for one full Gate485 frame (11 bytes)
      * plus headroom; bytes drain via USART_RDR reads.  Currently only
-     * USART2 is wired to a chardev; the other slots' queues stay
+     * USART1 is wired to a chardev; the other slots' queues stay
      * empty. */
     uint8_t  usart_rx_buf[HC32F460_NUM_USART][32];
     uint8_t  usart_rx_head[HC32F460_NUM_USART];
