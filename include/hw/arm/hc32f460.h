@@ -35,11 +35,19 @@
 #define HC32F460_AOS_BASE       0x40010800
 #define HC32F460_AOS_SIZE       0x400
 
-#define HC32F460_USART1_BASE    0x4001D000
-#define HC32F460_USART2_BASE    0x4001D400
-#define HC32F460_USART3_BASE    0x40021000
-#define HC32F460_USART4_BASE    0x40021400
+#define HC32F460_USART1_BASE    0x4001D000  /* Gate485 smart meter, 9 600 8N1, RX-only */
+#define HC32F460_USART2_BASE    0x4001D400  /* Net485 master/slave, 4 800 8N1, bidirectional */
+#define HC32F460_USART3_BASE    0x40021000  /* Modbus RTU debug, 9 600 8N1 */
+#define HC32F460_USART4_BASE    0x40021400  /* DWIN display, 57 600 8N1, TX-only */
 #define HC32F460_USART_SIZE     0x1C
+
+/* Per-USART baud rates derived from runtime BRR + CR1.OVER8 + PR.PSC
+ * against the DDL formula
+ *   B = (PCLK1 / PSC_div) × (128 + DIV_F) /
+ *       (8 × (2 − OVER8) × (DIV_I + 1) × 256)
+ * with PCLK1 = 40 MHz, OVER8 = 1 (8× oversampling) on every USART.
+ * All four hit a standard rate within ≤0.25 %.  Source: firmware
+ * register state — see EMULATION.md "USART × 4" for the full table. */
 
 #define HC32F460_PWC_BASE       0x40048000      /* FCG0-FCG0PC */
 #define HC32F460_PWC_SIZE       0x20
@@ -118,9 +126,22 @@
 #define HC32F460_NUM_IRQ        128
 
 /* ── Clock ───────────────────────────────────────────────────────── */
-/* Clock tree after PLL init (system_clock_init @ 0x117dc):
- *   HRC 16 MHz → MPLL (M=2, N=40, P=2) → SYSCLK = 160 MHz
- *   CMU_SCFGR = 0x00022222:
+/* Clock tree, fully verified from the firmware image (no QEMU runtime
+ * needed for any of these numbers):
+ *
+ *   HRC 16 MHz  ← ICG1 @ flash 0x404 = 0xFFFFFEFF, bit 0
+ *                (HRCFREQSEL) = 1 → DDL `ICG_HRC_16M`.
+ *   ↓
+ *   MPLL  ← system_clock_init @ 0x11792 builds a 5-u32 stack struct
+ *           {P, Q, R, N, M} = {2, 2, 2, 40, 2}, hands it to
+ *           CLK_MpllConfig @ 0x1194c which BFI-encodes
+ *           (struct[i] − 1) into PLLCFGR (CMU + 0x100): P=1, Q=1,
+ *           R=1, N=39, M=1.
+ *   ↓
+ *   VCO = HRC × (N+1) / (M+1) = 16 × 40 / 2 = 320 MHz
+ *   SYSCLK = VCO / (P+1) = 320 / 2 = 160 MHz
+ *   ↓
+ *   CMU_SCFGR = 0x00022222 (CMU + 0x20)  ← CLK_SetSysClkDiv @ 0x11d20
  *     HCLK  = SYSCLK/1 = 160 MHz  (CPU core, SysTick — LOAD=159999)
  *     EXCLK = SYSCLK/1 = 160 MHz
  *     PCLK0 = SYSCLK/4 =  40 MHz  (Timer6, PWM)

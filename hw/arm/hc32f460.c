@@ -1322,12 +1322,15 @@ static void hc32f460_usart2_tx_complete(void *opaque)
 /*
  * Byte-on-wire time in nanoseconds for USART4 (DWIN display).
  *
- * HC32F460 BRR has DIV_INTEGER[15:8] and DIV_FRACTION[6:0].
- * The baud rate depends on PCLK1 which is PLL-derived — we don't
- * model the CMU/PLL, so we can't compute the exact baud rate.
- * Use 115200 baud (standard DWIN T5L rate): 10 bits / 115200 = 86.8 µs.
+ * Verified against the firmware's actual config (BRR=0x55FD,
+ * CR1.OVER8=1, PR.PSC=0 → ÷1 prescaler with PCLK1=40 MHz):
+ *   B = 40e6 × (128 + 125) / (8 × 1 × 86 × 256) ≈ 57 461 baud
+ * which is the standard 57 600 rate within 0.25 %.  At 10 bits per
+ * 8N1 byte, one byte takes ≈ 173.6 µs.  (Earlier this constant was
+ * set for 115 200 baud on the assumption that DWIN T5L's default
+ * rate applied — actual firmware programmes the slower rate.)
  */
-#define USART4_BYTE_NS  86806  /* 115200 baud, 10 bits (8N1) */
+#define USART4_BYTE_NS  173611  /* 57600 baud, 10 bits (8N1) */
 
 /* ── Per-USART RX FIFO + chardev plumbing ─────────────────────────
  *
