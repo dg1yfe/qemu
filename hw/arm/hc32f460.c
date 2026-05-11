@@ -1101,6 +1101,7 @@ static void dwin_log_byte(uint8_t b)
 
 /* HC32F460 event source IDs (from en_event_src_t in DDL) */
 #define EVT_SRC_USART1_TI   280
+#define EVT_SRC_USART2_RI   284     /* USART2 receive (RXNE) — Gate485 RX */
 #define EVT_SRC_USART2_TI   285
 #define EVT_SRC_USART3_TI   290
 #define EVT_SRC_USART4_TI   295
@@ -1134,6 +1135,71 @@ static void hc32f460_usart4_tx_complete(void *opaque)
  */
 #define USART4_BYTE_NS  86806  /* 115200 baud, 10 bits (8N1) */
 
+/* ── Per-USART RX FIFO + chardev plumbing ─────────────────────────
+ *
+ * Currently wired only for USART2 (the Gate485 smart-meter bus); the
+ * other USART slots have empty queues and no chardev callbacks.  When
+ * a chardev byte arrives we enqueue it, set USART_SR.RXNE, and pulse
+ * the RX-IRQ event source for that USART so any firmware that's
+ * INTC-routed it gets the interrupt.  The firmware reads USART_RDR
+ * to dequeue, which clears RXNE when the queue drains.
+ */
+static int usart_rx_event_id(int idx)
+{
+    /* Only USART2 RX is wired right now.  Other slots return -1
+     * (unrouted) so the chardev callbacks are a no-op for them. */
+    return idx == 1 ? EVT_SRC_USART2_RI : -1;
+}
+
+static bool usart_rx_queue_empty(HC32F460State *s, int idx)
+{
+    return s->usart_rx_head[idx] == s->usart_rx_tail[idx];
+}
+
+static unsigned usart_rx_queue_count(HC32F460State *s, int idx)
+{
+    return (unsigned)(uint8_t)(s->usart_rx_tail[idx] - s->usart_rx_head[idx]);
+}
+
+static void usart_rx_enqueue(HC32F460State *s, int idx,
+                              const uint8_t *bytes, int len)
+{
+    int evt = usart_rx_event_id(idx);
+
+    for (int i = 0; i < len; i++) {
+        unsigned cap = sizeof(s->usart_rx_buf[idx]);
+        if (usart_rx_queue_count(s, idx) >= cap) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "USART%d RX FIFO overflow (cap %u) — byte dropped\n",
+                          idx + 1, cap);
+            continue;
+        }
+        s->usart_rx_buf[idx][s->usart_rx_tail[idx] % cap] = bytes[i];
+        s->usart_rx_tail[idx]++;
+    }
+
+    /* Drive the source level high so the INTC mux raises the slot.
+     * The firmware's RXNE ISR drains one byte per invocation; we keep
+     * the line high until the queue is empty (level mode handles the
+     * re-trigger naturally). */
+    if (evt >= 0 && !usart_rx_queue_empty(s, idx)) {
+        hc32f460_intc_set_source_level(s, evt, 1);
+    }
+}
+
+static int hc32f460_usart2_chr_can_receive(void *opaque)
+{
+    HC32F460State *s = opaque;
+    unsigned cap = sizeof(s->usart_rx_buf[1]);
+    return cap - usart_rx_queue_count(s, 1);
+}
+
+static void hc32f460_usart2_chr_receive(void *opaque, const uint8_t *buf, int size)
+{
+    HC32F460State *s = opaque;
+    usart_rx_enqueue(s, 1, buf, size);
+}
+
 static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
 {
     USARTOpaque *u = opaque;
@@ -1141,16 +1207,57 @@ static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
     int idx = u->index;
 
     switch (offset) {
-    case USART_SR:
+    case USART_SR: {
+        uint64_t sr = USART_SR_TXE | USART_SR_TC;
         /* USART4: TC is cleared while TX timer is running */
         if (idx == 3 && timer_pending(s->usart4_tx_timer)) {
-            return USART_SR_TXE;  /* buffer empty but TX not complete */
+            sr = USART_SR_TXE;  /* buffer empty but TX not complete */
         }
-        return USART_SR_TXE | USART_SR_TC;
-    case USART_TDR:
+        if (!usart_rx_queue_empty(s, idx)) {
+            sr |= USART_SR_RXNE;
+        }
+        return sr;
+    }
+    case USART_TDR: {
+        /* HC32F460 collapses TDR (offset 4) and RDR (offset 6) onto a
+         * single 32-bit-aligned register at offset 4: the low 16 bits
+         * are the TX buffer (write-only), the high 16 bits are the RX
+         * buffer (read-only).  `usart_receive_data` @ flash 0x1AE84
+         * does `*(int*)(base+4)` then `(x << 7) >> 23` to pull bits
+         * 16..23.  Honour that for size=4 reads.  size=2 access at
+         * offset 6 (handled below in the byte-fallthrough block) also
+         * pops a byte for direct-RDR-read callers. */
+        if (size == 4 && !usart_rx_queue_empty(s, idx)) {
+            unsigned cap = sizeof(s->usart_rx_buf[idx]);
+            uint8_t  b   = s->usart_rx_buf[idx][s->usart_rx_head[idx] % cap];
+            s->usart_rx_head[idx]++;
+            if (usart_rx_queue_empty(s, idx)) {
+                int evt = usart_rx_event_id(idx);
+                if (evt >= 0) {
+                    hc32f460_intc_set_source_level(s, evt, 0);
+                }
+            }
+            return (uint64_t)b << 16;
+        }
         return 0;
-    case USART_RDR:
-        return 0;
+    }
+    case USART_RDR: {
+        if (usart_rx_queue_empty(s, idx)) {
+            return 0;
+        }
+        unsigned cap = sizeof(s->usart_rx_buf[idx]);
+        uint8_t  b   = s->usart_rx_buf[idx][s->usart_rx_head[idx] % cap];
+        s->usart_rx_head[idx]++;
+        /* Drop the INTC source level once the queue drains so the
+         * firmware's ISR doesn't keep re-firing on an empty queue. */
+        if (usart_rx_queue_empty(s, idx)) {
+            int evt = usart_rx_event_id(idx);
+            if (evt >= 0) {
+                hc32f460_intc_set_source_level(s, evt, 0);
+            }
+        }
+        return b;
+    }
     case USART_BRR:
         return s->usart_brr[idx];
     case USART_CR1:
@@ -3880,6 +3987,23 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
         Chardev *chr = serial_hd(0);
         if (chr) {
             qemu_chr_fe_init(&s->usart4_chr, chr, &error_abort);
+        }
+    }
+
+    /* Connect USART2 to second serial chardev (Gate485 smart-meter
+     * bus, RX-only — TX bytes from the firmware are still logged via
+     * hc32f460_usart_write).  Boot with `-serial pty -serial pty` to
+     * get a PTY for each, then run tools/gate485_emitter.py against
+     * the second PTY to inject smart-meter frames. */
+    {
+        Chardev *chr = serial_hd(1);
+        if (chr) {
+            qemu_chr_fe_init(&s->usart2_chr, chr, &error_abort);
+            qemu_chr_fe_set_handlers(&s->usart2_chr,
+                                     hc32f460_usart2_chr_can_receive,
+                                     hc32f460_usart2_chr_receive,
+                                     NULL, NULL,
+                                     s, NULL, true);
         }
     }
 

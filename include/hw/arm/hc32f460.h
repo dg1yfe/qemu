@@ -160,6 +160,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(HC32F460State, HC32F460_SOC)
 /* USART SR bits */
 #define USART_SR_TXE  (1 << 7)   /* TX buffer empty */
 #define USART_SR_TC   (1 << 6)   /* TX complete */
+#define USART_SR_RXNE (1 << 5)   /* RX buffer not empty (byte available) */
 
 /* Number of USART instances */
 #define HC32F460_NUM_USART  4
@@ -284,6 +285,21 @@ struct HC32F460State {
 
     /* USART4 TX completion timer — models byte-on-wire time */
     QEMUTimer *usart4_tx_timer;
+
+    /* USART2 chardev frontend (Gate485 smart-meter bus via -serial).
+     * The wallbox firmware reads USART2 RX byte-by-byte from RXNE IRQ
+     * (isr_usart2_rxne @ flash 0x20FEC, INTC source 0x11C / NVIC slot
+     * 16) into a 128-byte ringbuffer at 0x2000DE24, which gate485_task
+     * @ 0x19780 then frame-parses. */
+    CharFrontend usart2_chr;
+
+    /* Per-USART RX FIFO.  Sized for one full Gate485 frame (11 bytes)
+     * plus headroom; bytes drain via USART_RDR reads.  Currently only
+     * USART2 is wired to a chardev; the other slots' queues stay
+     * empty. */
+    uint8_t  usart_rx_buf[HC32F460_NUM_USART][32];
+    uint8_t  usart_rx_head[HC32F460_NUM_USART];
+    uint8_t  usart_rx_tail[HC32F460_NUM_USART];
 
     /* I2C register backing store (3 units × 0x40 bytes) */
     uint8_t i2c_regs[HC32F460_NUM_I2C][HC32F460_I2C_SIZE];
