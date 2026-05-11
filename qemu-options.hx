@@ -4683,9 +4683,17 @@ DEF("serial", HAS_ARG, QEMU_OPTION_serial, \
     QEMU_ARCH_ALL)
 DEF("meter", HAS_ARG, QEMU_OPTION_meter, \
     "-meter dev      attach a Gate485 smart-meter backend to char\n"
-    "                device 'dev' (uswb11a2 machine, USART2).  Same\n"
-    "                <dev> syntax as -serial (pty, /dev/ttyXX,\n"
-    "                tcp:..., null, ...).  See tools/gate485_emitter.py.\n",
+    "                device 'dev' (uswb11a2 machine, USART1, RX-only).\n"
+    "                See tools/gate485_emitter.py.\n",
+    QEMU_ARCH_ALL)
+DEF("net485", HAS_ARG, QEMU_OPTION_net485, \
+    "-net485 dev     attach a Net485 master/slave backend to char\n"
+    "                device 'dev' (uswb11a2 machine, USART2,\n"
+    "                bidirectional).  Same <dev> syntax as -serial\n"
+    "                (pty, /dev/ttyXX, unix:/path, tcp:..., null, ...).\n"
+    "                Use tools/net485_emitter.py for a single-box\n"
+    "                peer, or its --mode hub to bridge multiple\n"
+    "                QEMU instances on one virtual bus.\n",
     QEMU_ARCH_ALL)
 DEF("flash-overlay", HAS_ARG, QEMU_OPTION_flash_overlay, \
     "-flash-overlay file\n"

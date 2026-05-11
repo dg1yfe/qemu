@@ -1307,6 +1307,18 @@ static void hc32f460_usart4_tx_complete(void *opaque)
     hc32f460_aos_notify(s, EVT_SRC_USART4_TI);
 }
 
+/* USART2 (Net485) byte-on-wire timer.  Scheduled from the TDR write
+ * handler; on fire, pulses EVT_SRC_USART2_TI so the firmware's
+ * isr_net485_txe ISR runs cleanly between byte writes (avoids the
+ * NVIC re-trigger race when level transitions happen back-to-back
+ * inside the same MMIO handler). */
+static void hc32f460_usart2_tx_complete(void *opaque)
+{
+    HC32F460State *s = opaque;
+    hc32f460_intc_set_source_level(s, EVT_SRC_USART2_TI, 1);
+    hc32f460_intc_set_source_level(s, EVT_SRC_USART2_TI, 0);
+}
+
 /*
  * Byte-on-wire time in nanoseconds for USART4 (DWIN display).
  *
@@ -1328,9 +1340,14 @@ static void hc32f460_usart4_tx_complete(void *opaque)
  */
 static int usart_rx_event_id(int idx)
 {
-    /* Only USART1 RX is wired right now.  Other slots return -1
-     * (unrouted) so the chardev callbacks are a no-op for them. */
-    return idx == 0 ? EVT_SRC_USART1_RI : -1;
+    /* USART1 (Gate485) and USART2 (Net485) are wired to chardevs.
+     * Other slots return -1 (unrouted) so chardev callbacks would
+     * no-op for them. */
+    switch (idx) {
+    case 0: return EVT_SRC_USART1_RI;
+    case 1: return EVT_SRC_USART2_RI;
+    default: return -1;
+    }
 }
 
 static bool usart_rx_queue_empty(HC32F460State *s, int idx)
@@ -1380,6 +1397,19 @@ static void hc32f460_usart1_chr_receive(void *opaque, const uint8_t *buf, int si
 {
     HC32F460State *s = opaque;
     usart_rx_enqueue(s, 0, buf, size);
+}
+
+static int hc32f460_usart2_chr_can_receive(void *opaque)
+{
+    HC32F460State *s = opaque;
+    unsigned cap = sizeof(s->usart_rx_buf[1]);
+    return cap - usart_rx_queue_count(s, 1);
+}
+
+static void hc32f460_usart2_chr_receive(void *opaque, const uint8_t *buf, int size)
+{
+    HC32F460State *s = opaque;
+    usart_rx_enqueue(s, 1, buf, size);
 }
 
 static uint64_t hc32f460_usart_read(void *opaque, hwaddr offset, unsigned size)
@@ -1503,6 +1533,33 @@ static void hc32f460_usart_write(void *opaque, hwaddr offset,
              * which writes the next byte to TDR, restarting the cycle. */
             int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             timer_mod(s->usart4_tx_timer, now + USART4_BYTE_NS);
+        } else if (idx == 1) {
+            /* USART2 = Net485.  Push every TDR byte to the attached
+             * chardev so a host-side peer (net485_emitter.py) or a
+             * hub bridging multiple QEMU instances can see what the
+             * firmware is sending.  Schedule a deferred TI pulse so
+             * the firmware's TXE byte pump (`isr_net485_txe`) runs
+             * on a fresh CPU cycle — pulsing TI synchronously inside
+             * this handler causes NVIC edge races.
+             *
+             * Known fidelity gap: the firmware emits 11-byte frames
+             * (`5A A5 07 NODE_H NODE_L PAYLOAD_LEN P0 P1 CRC_L CRC_H 30`)
+             * but the model captures only 10/frame on the chardev —
+             * one byte is dropped per polling cycle.  The cause is
+             * the simplified TXE/TC model (always-ready SR) combined
+             * with the deferred TI: the firmware writes the first
+             * byte then doesn't wait for TXE to clear, so the
+             * downstream ISR pump skips one iteration.  Workable for
+             * single-box testing (emitter writes are byte-perfect)
+             * and unidirectional probes; multi-QEMU bridging will
+             * see this loss on both sides — file it as a follow-up
+             * if bidirectional fidelity becomes critical. */
+            if (qemu_chr_fe_backend_connected(&s->usart2_chr)) {
+                qemu_chr_fe_write_all(&s->usart2_chr, &byte, 1);
+            }
+            /* ~one bit-time at 460800 baud = 2.17µs */
+            timer_mod(s->usart2_tx_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000);
         } else {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "USART%d TX: 0x%02X '%c'\n",
@@ -4380,9 +4437,31 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
         }
     }
 
+    /* Connect USART2 to the named "net485" chardev (Net485 master/
+     * slave bus, bidirectional).  Attach with `-net485 <dev>` (PTY,
+     * Unix socket connecting to a hub, TCP socket, …).  RX bytes
+     * pulse EVT_SRC_USART2_RI; firmware TX bytes are forwarded
+     * through the TDR write hook in hc32f460_usart_write.  See
+     * tools/net485_emitter.py. */
+    {
+        Chardev *chr = qemu_chr_find("net485");
+        if (chr) {
+            qemu_chr_fe_init(&s->usart2_chr, chr, &error_abort);
+            qemu_chr_fe_set_handlers(&s->usart2_chr,
+                                     hc32f460_usart2_chr_can_receive,
+                                     hc32f460_usart2_chr_receive,
+                                     NULL, NULL,
+                                     s, NULL, true);
+        }
+    }
+
     /* USART4 TX-complete timer (models byte-on-wire time) */
     s->usart4_tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                       hc32f460_usart4_tx_complete, s);
+
+    /* USART2 TX-complete timer (Net485 — fires TI to clock the next byte) */
+    s->usart2_tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                      hc32f460_usart2_tx_complete, s);
 
     /* Zero-crossing timer (async to ADC sampling, models Timer6 capture) */
     s->zc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,

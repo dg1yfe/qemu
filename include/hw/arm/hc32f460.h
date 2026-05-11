@@ -316,10 +316,19 @@ struct HC32F460State {
      * is Net485 (master/slave). */
     CharFrontend usart1_chr;
 
+    /* USART2 chardev frontend (Net485 master/slave bus, attached via
+     * `-net485 <dev>`).  Bidirectional: RX bytes pushed by the
+     * chardev backend land in the per-USART RX FIFO and pulse
+     * EVT_SRC_USART2_RI; firmware TX bytes (TDR writes) are forwarded
+     * to the backend so a host-side peer / hub can see them.  Used
+     * by tools/net485_emitter.py — see that file for the protocol. */
+    CharFrontend usart2_chr;
+    QEMUTimer   *usart2_tx_timer;   /* fires USART2_TI a tick after TDR write */
+
     /* Per-USART RX FIFO.  Sized for one full Gate485 frame (11 bytes)
-     * plus headroom; bytes drain via USART_RDR reads.  Currently only
-     * USART1 is wired to a chardev; the other slots' queues stay
-     * empty. */
+     * plus headroom; bytes drain via USART_RDR reads.  USART1 (Gate485)
+     * and USART2 (Net485) are wired to chardevs; the other slots'
+     * queues stay empty. */
     uint8_t  usart_rx_buf[HC32F460_NUM_USART][32];
     uint8_t  usart_rx_head[HC32F460_NUM_USART];
     uint8_t  usart_rx_tail[HC32F460_NUM_USART];

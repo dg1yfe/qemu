@@ -1302,6 +1302,7 @@ struct device_config {
         DEV_GDB,       /* -gdb, -s */
         DEV_SCLP,      /* s390 sclp */
         DEV_METER,     /* -meter         */
+        DEV_NET485,    /* -net485        */
     } type;
     const char *cmdline;
     Location loc;
@@ -1512,6 +1513,27 @@ static bool meter_parse(const char *devname, Error **errp)
     }
     if (!qemu_chr_new_mux_mon("meter", devname, NULL)) {
         error_setg(errp, "could not connect smart-meter device to "
+                   "character backend '%s'", devname);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * -net485 <dev>  registers a chardev labelled "net485" that the
+ * machine model attaches to USART2 (the Net485 master/slave RS485
+ * bus).  Bidirectional: RX bytes pulse USART2_RI; firmware TX
+ * bytes are forwarded back through the same chardev.  Pair with
+ * tools/net485_emitter.py (master/slave/hub modes) or a Unix-
+ * socket hub connecting multiple QEMU instances.
+ */
+static bool net485_parse(const char *devname, Error **errp)
+{
+    if (strcmp(devname, "none") == 0) {
+        return true;
+    }
+    if (!qemu_chr_new_mux_mon("net485", devname, NULL)) {
+        error_setg(errp, "could not connect Net485 device to "
                    "character backend '%s'", devname);
         return false;
     }
@@ -2151,6 +2173,7 @@ static void qemu_create_late_backends(void)
 
     foreach_device_config_or_exit(DEV_SERIAL, serial_parse);
     foreach_device_config_or_exit(DEV_METER, meter_parse);
+    foreach_device_config_or_exit(DEV_NET485, net485_parse);
     foreach_device_config_or_exit(DEV_PARALLEL, parallel_parse);
     foreach_device_config_or_exit(DEV_DEBUGCON, debugcon_parse);
 
@@ -3392,6 +3415,9 @@ void qemu_init(int argc, char **argv)
                 break;
             case QEMU_OPTION_meter:
                 add_device_config(DEV_METER, optarg);
+                break;
+            case QEMU_OPTION_net485:
+                add_device_config(DEV_NET485, optarg);
                 break;
             case QEMU_OPTION_flash_overlay:
                 qemu_set_flash_overlay_path(optarg);
