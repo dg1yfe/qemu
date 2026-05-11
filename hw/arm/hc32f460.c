@@ -1594,11 +1594,15 @@ static void hc32f460_usart_write(void *opaque, hwaddr offset,
              * Net485 burst takes ≈ 25 ms instead of completing in a
              * single virtual instant.
              *
-             * Note on PTY backends: macOS PTYs have ~1–4 KB kernel
-             * buffers and can drop bytes if the reader doesn't drain
-             * fast enough.  For full-fidelity capture (especially the
-             * multi-QEMU hub bridge), prefer `-net485 unix:/path`
-             * over `-net485 pty`. */
+             * Note on PTY readers: chardev forwarding to the PTY is
+             * byte-perfect, but a reader that opens the PTY in
+             * default canonical (cooked) mode will lose bytes due to
+             * termios filtering (ICRNL, ISTRIP, line buffering, …).
+             * Always open the PTY with `iflag = oflag = lflag = 0`
+             * before reading — the emitter's `open_serial()` does
+             * this, plain `cat <pty>` does not.  Multi-QEMU
+             * bridging via `-net485 unix:<path>,server,nowait` is
+             * the simplest setup (no termios surface area at all). */
             if (qemu_chr_fe_backend_connected(&s->usart2_chr)) {
                 qemu_chr_fe_write_all(&s->usart2_chr, &byte, 1);
             }
