@@ -4717,28 +4717,38 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
 
 /* ── VMState (snapshot save/restore) ────────────────────────────────
  *
- * Captured: every peripheral backing-store, the world model, EFM
- * lock state, USART RX FIFOs, INTC routing, peripheral register
- * scratch.  RAM (flash + SRAM3 + SRAM12) is saved automatically by
- * QEMU's migration framework; the ARMv7M CPU + NVIC + SysTick are
- * saved by their own device VMStates.
+ * Captured by this VMSD: every peripheral backing-store, the world
+ * model, EFM lock state, USART RX FIFOs, INTC routing, peripheral
+ * register scratch.
  *
- * Not captured (deliberately, v1):
+ * Captured automatically by QEMU's standard migration framework
+ * (NOT in this VMSD, but worth knowing):
+ *   - Flash MR contents — `memory_region_init_rom_device` registers
+ *     a RAMBlock that lives on the migration RAM list.  An EFM
+ *     write made just before save survives restore exactly.
+ *     Verified empirically: poke 0x10000 to 0x55, save, delete the
+ *     overlay file, restore → byte is still 0x55 (came from the
+ *     snapshot, not the kernel reload or overlay replay).
+ *   - SRAM3 + SRAM12 — same mechanism.
+ *   - ARMv7M CPU + NVIC + SysTick — their own device VMSDs.
+ *
+ * NOT captured (deliberately, v1):
  *   - CharFrontends for `-meter` / `-net485` / `-debug` / `-serial`:
  *     QEMU keeps the chardev backend alive across savevm/loadvm; the
  *     external peer (emitter / hub / DWIN reader) may need to
  *     reconnect.  The firmware-side RX FIFOs are saved so any bytes
  *     already buffered survive.
  *   - QEMUTimer pointers (usart{2,3,4}_tx_timer, zc_timer, tmr6/tmra
- *     timers): a timer scheduled at virtual-time T won't fire after
- *     loadvm jumps the clock backward — but the firmware reschedules
- *     on every TDR write / ADC tick, so the next tick after load
- *     re-arms cleanly.  Migrating timers via VMSTATE_TIMER_PTR is a
- *     follow-up if a real fast-forward / replay flow needs it.
- *   - Flash overlay file: the on-disk file is independent of the
- *     snapshot.  Restoring a snapshot taken before some EFM writes
- *     does NOT roll the overlay file back; if that matters, snapshot
- *     and overlay both have to be archived together.
+ *     timers): the post_load hook below re-arms Timer6 + TimerA
+ *     from their saved GCONR/BCSTRL registers; USART TX timers and
+ *     zc_timer self-re-arm on the next TDR write / ADC sample.
+ *   - Flash overlay FILE: lives independently on disk, but the
+ *     post_load hook below resyncs it against the snapshot-restored
+ *     flash MR.  Every 8 KB sector that differs from the on-disk
+ *     kernel is written into the overlay; matching sectors have
+ *     their bitmap bit cleared.  A future fresh boot WITHOUT
+ *     `-incoming` but WITH the same `-flash-overlay` then produces
+ *     a flash MR identical to the one we just restored.
  */
 /* The WorldModelState struct mixes doubles, bools, and uints.  Our
  * QEMU build doesn't expose a VMSTATE_DOUBLE/FLOAT64 macro, so we
@@ -4746,13 +4756,70 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
  * development setup (the layout is determined by our QEMU build, not
  * the firmware ABI); cross-architecture migration is out of scope. */
 
+/* Re-sync the flash overlay file (if one is attached) against the
+ * snapshot-restored flash MR.  Without this, the overlay would be
+ * stale: it reflects writes made BEFORE save, but the restored flash
+ * MR holds the writes that were live at save time.  After this sync
+ * the file lists exactly the sectors that differ from the on-disk
+ * kernel image — i.e. a fresh boot WITHOUT `-incoming` but WITH the
+ * same `-flash-overlay` produces a flash MR identical to the one we
+ * just restored.
+ *
+ * Algorithm: read the kernel image into a temp buffer, walk all 64
+ * sectors, and for each one either mark it overlaid + write the
+ * sector data, or clear its bit (matches the kernel, no overlay
+ * needed).  Then rewrite the 256-byte header so the bitmap reflects
+ * the new state. */
+static void flash_overlay_resync_after_snapshot(HC32F460State *s)
+{
+    if (s->flash_overlay_fd < 0) {
+        return;
+    }
+    uint8_t *kernel = g_malloc(HC32F460_FLASH_SIZE);
+    if (uswb11a2_read_kernel_bytes(kernel, HC32F460_FLASH_SIZE) < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "flash-overlay: cannot re-read kernel for resync; "
+                      "the overlay file may now be inconsistent with the "
+                      "restored flash MR\n");
+        g_free(kernel);
+        return;
+    }
+    uint8_t *flash = memory_region_get_ram_ptr(&s->flash);
+    uint64_t new_bitmap = 0;
+    unsigned written = 0;
+    for (unsigned n = 0; n < FLASH_OVERLAY_NUM_SECTORS; n++) {
+        size_t off = n * EFM_FLASH_SECTOR_SIZE;
+        if (memcmp(flash + off, kernel + off, EFM_FLASH_SECTOR_SIZE) == 0) {
+            continue;   /* matches kernel — no overlay entry needed */
+        }
+        new_bitmap |= (1ULL << n);
+        if (pwrite(s->flash_overlay_fd, flash + off, EFM_FLASH_SECTOR_SIZE,
+                   FLASH_OVERLAY_SECTOR_OFFSET(n)) != EFM_FLASH_SECTOR_SIZE) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "flash-overlay: sector %u pwrite during resync "
+                          "failed: %s\n", n, strerror(errno));
+            continue;
+        }
+        written++;
+    }
+    s->flash_overlay_bitmap = new_bitmap;
+    flash_overlay_write_header(s);
+    qemu_log("flash-overlay: resync after snapshot — %u/%u sector%s "
+             "differ from kernel and were written to '%s'\n",
+             written, FLASH_OVERLAY_NUM_SECTORS,
+             written == 1 ? "" : "s", s->flash_overlay_path);
+    g_free(kernel);
+}
+
 /* Re-arm Timer6 + TimerA QEMUTimers from their saved register state.
  * VMSTATE captures the register backing stores but the timer-list
  * deadlines themselves are not migrated — without this hook, the
  * firmware sits frozen after loadvm because the 1 ms app tick and
  * 10 kHz ADC trigger never fire.  Each unit's `update_timer` helper
  * reads GCONR (or the TimerA equivalent), decides whether the unit
- * was supposed to be running, and re-schedules accordingly. */
+ * was supposed to be running, and re-schedules accordingly.  Also
+ * resyncs the flash overlay file (if any) so it agrees with the
+ * just-restored flash MR. */
 static int hc32f460_soc_post_load(void *opaque, int version_id)
 {
     HC32F460State *s = opaque;
@@ -4762,6 +4829,7 @@ static int hc32f460_soc_post_load(void *opaque, int version_id)
     for (int i = 0; i < HC32F460_NUM_TMRA; i++) {
         hc32f460_tmra_update_timer(s, i);
     }
+    flash_overlay_resync_after_snapshot(s);
     return 0;
 }
 

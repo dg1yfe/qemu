@@ -235,6 +235,33 @@ void uswb11a2_request_hard_reset(void)
     g_uswb11a2_hard_reset_pending = true;
 }
 
+/* Read the stashed kernel image into `buf` (up to HC32F460_FLASH_SIZE).
+ * Used by the snapshot post_load hook to re-sync the flash overlay file
+ * with the snapshot's flash MR state.  Returns the number of bytes
+ * copied, or -1 on error.  Pads short kernels with 0xFF (matching the
+ * machine-init layout). */
+ssize_t uswb11a2_read_kernel_bytes(uint8_t *buf, size_t buf_size)
+{
+    gchar *raw = NULL;
+    gsize  raw_len;
+
+    if (!g_uswb11a2_kernel_filename || buf_size < HC32F460_FLASH_SIZE) {
+        return -1;
+    }
+    if (!g_file_get_contents(g_uswb11a2_kernel_filename, &raw, &raw_len, NULL)) {
+        return -1;
+    }
+    if (raw_len > HC32F460_FLASH_SIZE) {
+        raw_len = HC32F460_FLASH_SIZE;
+    }
+    memcpy(buf, raw, raw_len);
+    if (raw_len < HC32F460_FLASH_SIZE) {
+        memset(buf + raw_len, 0xFF, HC32F460_FLASH_SIZE - raw_len);
+    }
+    g_free(raw);
+    return HC32F460_FLASH_SIZE;
+}
+
 /* Reload the original kernel image into the flash RAM.  Used by the
  * `world flash reset` HMP after wiping the overlay file, so the flash
  * MR reflects the on-disk kernel immediately (without waiting for a

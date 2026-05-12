@@ -465,4 +465,13 @@ int hc32f460_flash_overlay_init(HC32F460State *s, const char *path);
  */
 void uswb11a2_reload_kernel(void);
 
+/**
+ * Read the kernel image bytes into `buf`.  `buf_size` must be at
+ * least HC32F460_FLASH_SIZE; the buffer is filled with the on-disk
+ * kernel padded with 0xFF.  Returns HC32F460_FLASH_SIZE on success
+ * or -1 on error.  Used by the SoC's VMState post_load hook to
+ * re-sync the flash overlay file against the snapshot's flash MR.
+ */
+ssize_t uswb11a2_read_kernel_bytes(uint8_t *buf, size_t buf_size);
+
 #endif /* HW_ARM_HC32F460_H */
