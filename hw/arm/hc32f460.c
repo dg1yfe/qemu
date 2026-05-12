@@ -2363,6 +2363,59 @@ static const MemoryRegionOps hc32f460_adc_ops = {
  * world_voltage_raw / world_current_raw alongside the ADC table). */
 static uint16_t world_temp_to_adc_raw(double temp_c);
 
+/* Classify a WS2812B LED's (R, G, B, brightness) into one of 8
+ * names: off, white, red, yellow, green, cyan, blue, magenta.
+ *
+ *   1. brightness == 0   OR   max(R,G,B) < 0x20   → "off"
+ *   2. (max - min) < max/4  (low saturation)      → "white"
+ *   3. otherwise: HSV hue → 6 sectors at 60° centred on the cube
+ *      corners (red / yellow / green / cyan / blue / magenta).
+ *
+ * Integer-only — no float math.  See "WS2812B LED state" in
+ * EMULATION.md for the rationale. */
+static const char *led_color_name(uint8_t r, uint8_t g, uint8_t b,
+                                   uint16_t brightness)
+{
+    if (brightness == 0) {
+        return "off";
+    }
+    uint8_t mx = r;
+    if (g > mx) mx = g;
+    if (b > mx) mx = b;
+    if (mx < 0x20) {
+        return "off";
+    }
+    uint8_t mn = r;
+    if (g < mn) mn = g;
+    if (b < mn) mn = b;
+    if ((mx - mn) < mx / 4) {
+        return "white";
+    }
+    /* Six 60° hue sectors.  Comparison `(med-mn) < (mx-mn)/2` picks
+     * the primary corner (red/green/blue); otherwise the secondary
+     * mix (yellow/cyan/magenta).  Boundaries fall consistently
+     * because integer division rounds toward zero. */
+    if (r == mx) {
+        if (g >= b) {
+            return ((g - b) < (r - b) / 2) ? "red" : "yellow";
+        } else {
+            return ((b - g) < (r - g) / 2) ? "red" : "magenta";
+        }
+    } else if (g == mx) {
+        if (r >= b) {
+            return ((r - b) < (g - b) / 2) ? "green" : "yellow";
+        } else {
+            return ((b - r) < (g - r) / 2) ? "green" : "cyan";
+        }
+    } else {                            /* b == mx */
+        if (r >= g) {
+            return ((r - g) < (b - g) / 2) ? "blue" : "magenta";
+        } else {
+            return ((g - r) < (b - r) / 2) ? "blue" : "cyan";
+        }
+    }
+}
+
 /* Timer6 Unit 2 capture clock: PCLK0 / 256 = 156250 Hz (firmware constant).
  * The firmware uses hardcoded 15,625,000 (centihz) = 156,250 Hz as Timer6
  * capture clock in its zero-crossing frequency calculation. */
@@ -2538,6 +2591,12 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                         and reload kernel image into
  *                                         flash MR (factory-reset for
  *                                         EFM-persisted state).
+ *   world led [raw]                     — print the firmware's WS2812B
+ *                                         LED state (14 LEDs, populated
+ *                                         by led_set_rgb_by_appstate).
+ *                                         Default: human-readable
+ *                                         (colour names + brightness%);
+ *                                         `raw`: per-LED RGB hex table.
  *   world rotary <name> <value>         — set a rotary config switch:
  *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
  *      current-max <0..4>  CH3 max-charge-current step
@@ -3498,6 +3557,96 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             monitor_printf(mon,
                 "Usage: world flash <show|reset|poke <addr> <byte>>\n");
         }
+    } else if (strncmp(cmd, "led", 3) == 0 &&
+               (cmd[3] == '\0' || cmd[3] == ' ')) {
+        /* `world led [raw]` — read the firmware's per-LED RGB+brightness
+         * buffer at 0x2000DBC0 (14 LEDs × 8 bytes: R, G, B, brightness
+         * each as u16 LE).
+         *
+         *   world led       human-readable: group consecutive LEDs by
+         *                   colour name (off / white / red / yellow /
+         *                   green / cyan / blue / magenta) and show
+         *                   brightness as percent.
+         *   world led raw   per-LED R/G/B/brightness hex table (debug).
+         *
+         * The firmware writes these via led_set_rgb_by_appstate
+         * @ flash 0x21168, then DMA-streams a WS2812B-encoded bit
+         * pattern out to the LED strip GPIO.  ws2812b_encode_led uses
+         * brightness as a percent: out = (channel * brightness) / 100. */
+        const char *args = cmd + 3;
+        while (*args == ' ') args++;
+        bool want_raw = false;
+        if (strcmp(args, "raw") == 0) {
+            want_raw = true;
+        } else if (*args != '\0') {
+            monitor_printf(mon, "Usage: world led [raw]\n");
+            return;
+        }
+
+        enum { LED_COUNT = 14, LED_STRIDE = 8, LED_BUF_BASE = 0x2000DBC0 };
+        uint8_t raw[LED_COUNT * LED_STRIDE];
+        if (address_space_read(&address_space_memory, LED_BUF_BASE,
+                               MEMTXATTRS_UNSPECIFIED, raw,
+                               sizeof(raw)) != MEMTX_OK) {
+            monitor_printf(mon, "led: address_space_read failed\n");
+            return;
+        }
+
+        if (want_raw) {
+            monitor_printf(mon,
+                "WS2812B LED strip (14 LEDs @ 0x%08X):\n", LED_BUF_BASE);
+            monitor_printf(mon,
+                "  LED   R    G    B    brightness\n");
+            for (unsigned n = 0; n < LED_COUNT; n++) {
+                unsigned o = n * LED_STRIDE;
+                uint16_t r = raw[o] | (raw[o + 1] << 8);
+                uint16_t g = raw[o + 2] | (raw[o + 3] << 8);
+                uint16_t b = raw[o + 4] | (raw[o + 5] << 8);
+                uint16_t br = raw[o + 6] | (raw[o + 7] << 8);
+                monitor_printf(mon,
+                    "  %2u   0x%02x 0x%02x 0x%02x   %u\n",
+                    n, r & 0xFF, g & 0xFF, b & 0xFF, br);
+            }
+        } else {
+            monitor_printf(mon,
+                "WS2812B LED strip (14 LEDs):\n");
+            const char *names[LED_COUNT];
+            uint16_t brightness[LED_COUNT];
+            for (unsigned n = 0; n < LED_COUNT; n++) {
+                unsigned o = n * LED_STRIDE;
+                uint8_t r = raw[o];
+                uint8_t g = raw[o + 2];
+                uint8_t b = raw[o + 4];
+                uint16_t br = raw[o + 6] | (raw[o + 7] << 8);
+                names[n] = led_color_name(r, g, b, br);
+                brightness[n] = br;
+            }
+            /* Group consecutive LEDs sharing the same colour name AND
+             * brightness (for non-off entries).  "off" groups ignore
+             * brightness. */
+            unsigned start = 0;
+            while (start < LED_COUNT) {
+                unsigned end = start;
+                bool is_off = (strcmp(names[start], "off") == 0);
+                while (end + 1 < LED_COUNT &&
+                       strcmp(names[end + 1], names[start]) == 0 &&
+                       (is_off || brightness[end + 1] == brightness[start])) {
+                    end++;
+                }
+                if (start == end) {
+                    monitor_printf(mon, "  LED  %2u       %-8s",
+                                   start, names[start]);
+                } else {
+                    monitor_printf(mon, "  LEDs %2u..%-2u   %-8s",
+                                   start, end, names[start]);
+                }
+                if (!is_off) {
+                    monitor_printf(mon, "  %u%%", brightness[start]);
+                }
+                monitor_printf(mon, "\n");
+                start = end + 1;
+            }
+        }
     } else if (strncmp(cmd, "show", 4) == 0) {
         const char *cp_state;
         if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";
@@ -3521,7 +3670,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|temp|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset|flash\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset|flash|led\n");
     }
 }
 
