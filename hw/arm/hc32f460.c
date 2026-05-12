@@ -888,6 +888,27 @@ static void select_release_cb(void *opaque)
     gpio_ports[0].podr |= (1u << 10);
 }
 
+/* Forward-decl: estop_release_cb needs to recompute PD9 immediately
+ * after raising PB2, so the relay-contact monitor sees the mirror
+ * resume tracking PD8 without waiting for the next GPIO write. */
+static void hc32f460_gpio_update_feedback(void);
+
+/* QEMUTimer + release callback for `world estop trigger` —
+ * Switch 5 (PB2 active-low), the emergency-stop button.  The button
+ * is wired in series with the 4P contactor coil's +10VS return
+ * path, so while it's pressed the coil is unpowered regardless of
+ * what PD8 is commanding.  The release callback drives PB2 back
+ * high; the GPIO feedback function reacts to the live PB2 state to
+ * decide whether to force PD9 (mirror) LOW. */
+static QEMUTimer *estop_release_timer;
+
+static void estop_release_cb(void *opaque)
+{
+    gpio_ports[1].podr |= (1u << 2);
+    /* Recompute PD9 + downstream feedback now that PB2 is high. */
+    hc32f460_gpio_update_feedback();
+}
+
 /* Apply the PF2 hardware role strap based on the current world model
  * setting.  PF2 low = master PCB, PF2 high = slave PCB.  The firmware
  * reads this once at boot in role_detect() and stores it in
@@ -1006,11 +1027,21 @@ static void hc32f460_gpio_update_feedback(void)
         gpio_ports[4].podr &= ~0x0040;  /* PE6 low  (RCD reset) */
     }
 
-    /* PD8 → PD9 (inverted): relay coil drive vs. aux contact feedback. */
-    if (gpio_ports[3].podr & 0x0100) {
-        gpio_ports[3].podr &= ~0x0200u;     /* PD8 high → relay off → PD9 low */
+    /* PD8 → PD9 (inverted): relay coil drive vs. aux contact feedback.
+     *
+     * E-STOP hardware override: Switch 5 (PB2 active-low) is wired in
+     * series with the 4P contactor coil's +10VS return path.  While
+     * the button is pressed the coil is unpowered no matter what PD8
+     * commands, so the mechanical contactor opens and the NC mirror
+     * grounds PD9 LOW.  Model this by treating PB2 LOW as forcing the
+     * mirror LOW regardless of PD8 — the firmware sees an open
+     * contactor and (separately, via PB2's debounced channel-state
+     * byte at 0x2000C17C) transitions into appstate_emergency_stop_hold. */
+    bool pb2_low = !((gpio_ports[1].podr >> 2) & 1);
+    if (pb2_low || (gpio_ports[3].podr & 0x0100)) {
+        gpio_ports[3].podr &= ~0x0200u;     /* PD9 LOW: contactor open */
     } else {
-        gpio_ports[3].podr |= 0x0200u;      /* PD8 low  → relay on  → PD9 high */
+        gpio_ports[3].podr |= 0x0200u;      /* PD9 HIGH: contactor closed */
     }
 
     hc32f460_rotary_update();
@@ -2726,6 +2757,16 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                         the role+phase-allowed values and
  *                                         persists the new value to EEPROM.
  *                                         Single-shot: 100 ms press + release.
+ *   world estop trigger|press|release|status
+ *                                       — drive PB2 (Switch 5, emergency-stop).
+ *                                         Hardware-wired in series with the 4P
+ *                                         contactor coil supply: while PB2 is
+ *                                         LOW the contactor is forced open
+ *                                         (PD9 mirror LOW, charging current 0)
+ *                                         regardless of PD8.  The firmware
+ *                                         reacts via channel-3 short-release
+ *                                         event (0x2000C17C == 4) and
+ *                                         transitions to appstate_3 (e-stop).
  *   world show                          — display current world state
  *   world reset [hard]                  — reset the wallbox SoC.  Default
  *                                         (no arg) is a soft reset, the
@@ -3132,6 +3173,67 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         timer_mod(select_release_timer, now + 100 * 1000 * 1000LL);
         monitor_printf(mon,
             "Select button triggered (PA10 LOW for 100ms then HIGH)\n");
+    } else if (strncmp(cmd, "estop", 5) == 0 &&
+               (cmd[5] == '\0' || cmd[5] == ' ')) {
+        /*   world estop trigger      — tap PB2 LOW for 100 ms
+         *   world estop press        — hold PB2 LOW (use `release` to clear)
+         *   world estop release      — drive PB2 HIGH
+         *   world estop status       — show PB2 / PD8 / PD9 state
+         *
+         * Switch 5 (PB2 active-low) is the emergency-stop button.
+         * In hardware it is wired in series with the 4P contactor
+         * coil's +10VS return path, so pressing it physically opens
+         * the main contactor regardless of what PD8 commands.  The
+         * MCU observes via PB2 and, on the short-release event
+         * (channel-state byte 0x2000C17C == 4), transitions to
+         * appstate_emergency_stop_hold (state 3).
+         *
+         * Hardware effect modelled here while PB2 is LOW:
+         *   - PD9 (4P aux-contact mirror) forced LOW (contactor open)
+         *   - ADC charging current forced to 0 A
+         * Both restore to normal physics (mirror follows PD8) when
+         * PB2 returns HIGH.  The firmware-side appstate latch is
+         * independent and remains in state 3 until cover-off or a
+         * deliberate relay release. */
+        const char *args = cmd + 5;
+        while (*args == ' ') args++;
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if (strcmp(args, "trigger") == 0) {
+            gpio_ports[1].podr &= ~(1u << 2);
+            hc32f460_gpio_update_feedback();
+            timer_mod(estop_release_timer, now + 100 * 1000 * 1000LL);
+            monitor_printf(mon,
+                "E-stop triggered: PB2 LOW for 100ms (4P contactor "
+                "forced open, current=0, mirror PD9 LOW)\n");
+        } else if (strcmp(args, "press") == 0) {
+            timer_del(estop_release_timer);
+            gpio_ports[1].podr &= ~(1u << 2);
+            hc32f460_gpio_update_feedback();
+            monitor_printf(mon,
+                "E-stop held (PB2 LOW; contactor forced open until `release`)\n");
+        } else if (strcmp(args, "release") == 0) {
+            timer_del(estop_release_timer);
+            gpio_ports[1].podr |= (1u << 2);
+            hc32f460_gpio_update_feedback();
+            monitor_printf(mon,
+                "E-stop released (PB2 HIGH; PD9 resumes tracking PD8)\n");
+        } else if (strcmp(args, "status") == 0 || *args == '\0') {
+            bool pb2_low = !((gpio_ports[1].podr >> 2) & 1);
+            bool pd8_low = !((gpio_ports[3].podr >> 8) & 1);
+            bool pd9_high = (gpio_ports[3].podr >> 9) & 1;
+            bool pending = timer_pending(estop_release_timer);
+            monitor_printf(mon, "E-stop button (PB2): %s%s\n",
+                           pb2_low ? "PRESSED (LOW)" : "released (HIGH)",
+                           pending ? ", auto-release pending" : "");
+            monitor_printf(mon, "4P contactor PD8 cmd: %s\n",
+                           pd8_low ? "LOW (energise)" : "HIGH (off)");
+            monitor_printf(mon, "4P mirror     PD9: %s%s\n",
+                           pd9_high ? "HIGH (closed)" : "LOW (open)",
+                           (pb2_low && pd8_low) ? "  ← forced by e-stop" : "");
+        } else {
+            monitor_printf(mon,
+                "Usage: world estop trigger|press|release|status\n");
+        }
     } else if (strncmp(cmd, "rotary", 6) == 0) {
         const char *args = cmd + 6;
         while (*args == ' ') args++;
@@ -3895,7 +3997,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|temp|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset|flash|led|wdt\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|estop|rotary|error|peek|show|reset|flash|led|wdt\n");
     }
 }
 
@@ -3994,8 +4096,14 @@ static void hc32f460_world_generate_sample(HC32F460State *s)
      * regardless of what the EV or the world model wishes for.  This
      * mirrors real hardware and prevents the firmware from seeing
      * phantom current immediately after a relay drop / before
-     * `relay_enable_charging` actually closes the contacts. */
-    bool relay_closed = !((gpio_ports[3].podr >> 8) & 1);
+     * `relay_enable_charging` actually closes the contacts.
+     *
+     * Same AND with the e-stop button (PB2 active-low): pressing it
+     * physically interrupts the +10VS return for the coil regardless
+     * of PD8, so the contactor opens and current stops. */
+    bool pd8_low = !((gpio_ports[3].podr >> 8) & 1);
+    bool pb2_low = !((gpio_ports[1].podr >> 2) & 1);
+    bool relay_closed = pd8_low && !pb2_low;
     double i_eff = relay_closed ? w->i_rms : 0.0;
     uint16_t i_l1 = (uint16_t)world_current_raw(i_eff, w->phase, WORLD_PHASE_L1);
     uint16_t i_l2 = (uint16_t)world_current_raw(i_eff, w->phase, WORLD_PHASE_L2);
@@ -4793,6 +4901,10 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     /* Auto-release timer for `world select` (PA10 brief press) */
     select_release_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                         select_release_cb, NULL);
+
+    /* Auto-release timer for `world estop trigger` (PB2 brief press) */
+    estop_release_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                       estop_release_cb, NULL);
 
     /* ── RAM ─────────────────────────────────────────────────── */
     memory_region_init_ram(&s->sram3, OBJECT(dev), "hc32f460.sram3",
