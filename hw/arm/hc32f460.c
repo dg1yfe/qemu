@@ -14,6 +14,7 @@
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "migration/vmstate.h"
 #include "hw/arm/hc32f460.h"
 #include "hw/core/irq.h"
 #include "hw/arm/boot.h"
@@ -4714,11 +4715,115 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
                                 0x40000000, 0x20000000);
 }
 
+/* ── VMState (snapshot save/restore) ────────────────────────────────
+ *
+ * Captured: every peripheral backing-store, the world model, EFM
+ * lock state, USART RX FIFOs, INTC routing, peripheral register
+ * scratch.  RAM (flash + SRAM3 + SRAM12) is saved automatically by
+ * QEMU's migration framework; the ARMv7M CPU + NVIC + SysTick are
+ * saved by their own device VMStates.
+ *
+ * Not captured (deliberately, v1):
+ *   - CharFrontends for `-meter` / `-net485` / `-debug` / `-serial`:
+ *     QEMU keeps the chardev backend alive across savevm/loadvm; the
+ *     external peer (emitter / hub / DWIN reader) may need to
+ *     reconnect.  The firmware-side RX FIFOs are saved so any bytes
+ *     already buffered survive.
+ *   - QEMUTimer pointers (usart{2,3,4}_tx_timer, zc_timer, tmr6/tmra
+ *     timers): a timer scheduled at virtual-time T won't fire after
+ *     loadvm jumps the clock backward — but the firmware reschedules
+ *     on every TDR write / ADC tick, so the next tick after load
+ *     re-arms cleanly.  Migrating timers via VMSTATE_TIMER_PTR is a
+ *     follow-up if a real fast-forward / replay flow needs it.
+ *   - Flash overlay file: the on-disk file is independent of the
+ *     snapshot.  Restoring a snapshot taken before some EFM writes
+ *     does NOT roll the overlay file back; if that matters, snapshot
+ *     and overlay both have to be archived together.
+ */
+/* The WorldModelState struct mixes doubles, bools, and uints.  Our
+ * QEMU build doesn't expose a VMSTATE_DOUBLE/FLOAT64 macro, so we
+ * serialise the whole struct as raw bytes.  Safe for the single-host
+ * development setup (the layout is determined by our QEMU build, not
+ * the firmware ABI); cross-architecture migration is out of scope. */
+
+/* Re-arm Timer6 + TimerA QEMUTimers from their saved register state.
+ * VMSTATE captures the register backing stores but the timer-list
+ * deadlines themselves are not migrated — without this hook, the
+ * firmware sits frozen after loadvm because the 1 ms app tick and
+ * 10 kHz ADC trigger never fire.  Each unit's `update_timer` helper
+ * reads GCONR (or the TimerA equivalent), decides whether the unit
+ * was supposed to be running, and re-schedules accordingly. */
+static int hc32f460_soc_post_load(void *opaque, int version_id)
+{
+    HC32F460State *s = opaque;
+    for (int i = 0; i < HC32F460_NUM_TMR6; i++) {
+        hc32f460_tmr6_update_timer(s, i);
+    }
+    for (int i = 0; i < HC32F460_NUM_TMRA; i++) {
+        hc32f460_tmra_update_timer(s, i);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_hc32f460_soc = {
+    .name = TYPE_HC32F460_SOC,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = hc32f460_soc_post_load,
+    .fields = (const VMStateField[]) {
+        /* INTC routing + per-source level state */
+        VMSTATE_UINT32_ARRAY(intc_sel, HC32F460State, 128),
+
+        /* Peripheral backing stores (raw register state) */
+        VMSTATE_UINT8_ARRAY(aos_regs,      HC32F460State, HC32F460_AOS_SIZE),
+        VMSTATE_UINT8_ARRAY(cmu_regs,      HC32F460State, HC32F460_CMU_SIZE),
+        VMSTATE_UINT8_ARRAY(gpio_cfg_regs, HC32F460State, HC32F460_GPIO_CFG_SIZE),
+        VMSTATE_UINT8_ARRAY(pwc_regs,      HC32F460State, HC32F460_PWC_SIZE),
+        VMSTATE_UINT8_ARRAY(pwc_ctrl_regs, HC32F460State, HC32F460_PWC_CTRL_SIZE),
+
+        /* EFM lock + mode + overlay bitmap (overlay file is on-disk,
+         * not in the snapshot — fd/path re-resolve on load). */
+        VMSTATE_BOOL(efm_unlocked, HC32F460State),
+        VMSTATE_UINT32(efm_frmc, HC32F460State),
+        VMSTATE_UINT32(efm_fwmc, HC32F460State),
+        VMSTATE_UINT64(flash_overlay_bitmap, HC32F460State),
+
+        /* USART register backing stores + RX FIFOs */
+        VMSTATE_UINT32_ARRAY(usart_brr, HC32F460State, HC32F460_NUM_USART),
+        VMSTATE_UINT32_ARRAY(usart_cr1, HC32F460State, HC32F460_NUM_USART),
+        VMSTATE_UINT32_ARRAY(usart_cr2, HC32F460State, HC32F460_NUM_USART),
+        VMSTATE_UINT32_ARRAY(usart_cr3, HC32F460State, HC32F460_NUM_USART),
+        VMSTATE_UINT32_ARRAY(usart_pr,  HC32F460State, HC32F460_NUM_USART),
+        VMSTATE_UINT8_2DARRAY(usart_rx_buf, HC32F460State, HC32F460_NUM_USART, 32),
+        VMSTATE_UINT8_ARRAY(usart_rx_head, HC32F460State, HC32F460_NUM_USART),
+        VMSTATE_UINT8_ARRAY(usart_rx_tail, HC32F460State, HC32F460_NUM_USART),
+
+        /* I²C + Timer6 + TimerA + DMA + ADC scratch */
+        VMSTATE_UINT8_2DARRAY(i2c_regs,  HC32F460State,
+                              HC32F460_NUM_I2C, HC32F460_I2C_SIZE),
+        VMSTATE_UINT32_2DARRAY(tmr6_regs, HC32F460State,
+                               HC32F460_NUM_TMR6, HC32F460_TMR6_REG_SIZE / 4),
+        VMSTATE_UINT8_2DARRAY(tmra_regs,  HC32F460State,
+                              HC32F460_NUM_TMRA, HC32F460_TMRA_REG_SIZE),
+        VMSTATE_UINT32_2DARRAY(dma_regs,  HC32F460State,
+                               HC32F460_NUM_DMA, HC32F460_DMA_REG_SIZE / 4),
+        VMSTATE_UINT32_2DARRAY(adc_regs,  HC32F460State,
+                               HC32F460_NUM_ADC, HC32F460_ADC_REG_SIZE / 4),
+
+        /* World model (external physical environment) — raw bytes */
+        VMSTATE_BUFFER_UNSAFE(world, HC32F460State, 0,
+                              sizeof(WorldModelState)),
+
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void hc32f460_soc_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     dc->realize = hc32f460_soc_realize;
     device_class_set_legacy_reset(dc, hc32f460_soc_reset);
+    dc->vmsd = &vmstate_hc32f460_soc;
 }
 
 static const TypeInfo hc32f460_soc_info = {
