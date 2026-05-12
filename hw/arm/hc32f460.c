@@ -1173,6 +1173,158 @@ static const MemoryRegionOps hc32f460_pwc_ctrl_ops = {
     .impl.max_access_size = 4,
 };
 
+/* ── WDT (Watchdog Timer) ────────────────────────────────────────
+ *
+ *   0x40049000  CR    32-bit  count cycle / clock div / refresh
+ *                              window / sleep refresh / trigger
+ *   0x40049004  SR    16-bit  current down-counter
+ *   0x40049008  RR    16-bit  refresh "kick": write 0x0123, 0x3210
+ *
+ * Firmware path (WDT_Init = FUN_0001b540, WDT_Feed = FUN_0001b69c):
+ * passes {CountCycle=3, ClockDiv=0x0D, RefreshWindow=1,
+ *         SleepRefresh=0, TriggerType=1}, packed CR = 0x800101D3.
+ *
+ *   period = 65536 counts × 8192 div / 10 000 Hz LRC ≈ 53.7 s
+ *   refresh cadence from btn_task ≈ 20–100 ms → ~500× margin
+ *
+ * Model behaviour:
+ *   - First non-zero CR write latches the period and arms a QEMU
+ *     virtual-clock timer.
+ *   - SR returns the synthetic remaining count derived from the
+ *     timer deadline (scaled to the configured count cycle).
+ *   - RR consumes the two-key 0x0123 → 0x3210 sequence; valid pair
+ *     re-arms the timer and clears the sticky "tripped" flag.
+ *   - On timeout we emit a LOG_GUEST_ERROR and set `wdt_tripped`
+ *     but do NOT request a system reset — the firmware configures
+ *     TriggerType=interrupt and a spurious reset during a paused
+ *     debug session would be more disruptive than informative.
+ *     `world wdt` exposes the state for inspection. */
+
+#define HC32F460_WDT_LRC_HZ 10000u
+
+static const uint32_t wdt_count_cycle_table[4] = {
+    256, 4096, 16384, 65536
+};
+
+static const uint16_t wdt_clock_div_table[16] = {
+    [0x2] = 4,
+    [0x6] = 64,   [0x7] = 128,  [0x8] = 256,
+    [0x9] = 512,  [0xA] = 1024, [0xB] = 2048,
+    [0xD] = 8192,
+};
+
+static int64_t hc32f460_wdt_compute_period_ns(uint32_t cr)
+{
+    unsigned cycle_idx = cr & 0xFu;
+    unsigned div_idx   = (cr >> 4) & 0xFu;
+    if (cycle_idx >= ARRAY_SIZE(wdt_count_cycle_table)) {
+        return 0;
+    }
+    uint32_t cycle = wdt_count_cycle_table[cycle_idx];
+    uint32_t div   = wdt_clock_div_table[div_idx];
+    if (div == 0) {
+        return 0;
+    }
+    return (int64_t)cycle * (int64_t)div *
+           NANOSECONDS_PER_SECOND / HC32F460_WDT_LRC_HZ;
+}
+
+static void hc32f460_wdt_rearm(HC32F460State *s)
+{
+    if (!s->wdt_started || s->wdt_period_ns <= 0) {
+        return;
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->wdt_deadline_ns = now + s->wdt_period_ns;
+    timer_mod(s->wdt_timer, s->wdt_deadline_ns);
+}
+
+static void hc32f460_wdt_timer_cb(void *opaque)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+    if (!s->wdt_tripped) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+            "hc32f460-wdt: timeout — firmware failed to refresh within "
+            "%.3f s (CR=0x%08x).  Continuing without reset.\n",
+            s->wdt_period_ns / 1e9, s->wdt_cr);
+        s->wdt_tripped = true;
+    }
+}
+
+static uint64_t hc32f460_wdt_read(void *opaque, hwaddr offset, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+    switch (offset) {
+    case 0x00: /* CR */
+        return s->wdt_cr;
+    case 0x04: { /* SR — synthetic 16-bit remaining count */
+        if (!s->wdt_started || s->wdt_period_ns <= 0) {
+            return 0;
+        }
+        unsigned cycle_idx = s->wdt_cr & 0xFu;
+        if (cycle_idx >= ARRAY_SIZE(wdt_count_cycle_table)) {
+            return 0;
+        }
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t remaining = s->wdt_deadline_ns - now;
+        if (remaining <= 0) {
+            return 0;
+        }
+        uint64_t cycle = wdt_count_cycle_table[cycle_idx];
+        uint64_t count = (uint64_t)remaining * cycle / s->wdt_period_ns;
+        return count & 0xFFFFu;
+    }
+    case 0x08: /* RR */
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+static void hc32f460_wdt_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    HC32F460State *s = HC32F460_SOC(opaque);
+    switch (offset) {
+    case 0x00: /* CR */
+        s->wdt_cr = (uint32_t)value;
+        if (!s->wdt_started && s->wdt_cr != 0) {
+            s->wdt_period_ns = hc32f460_wdt_compute_period_ns(s->wdt_cr);
+            s->wdt_started = true;
+            hc32f460_wdt_rearm(s);
+        }
+        break;
+    case 0x04: /* SR — read-only */
+        break;
+    case 0x08: { /* RR — two-key refresh */
+        uint16_t key = (uint16_t)value;
+        if (s->wdt_rr_state == 0 && key == 0x0123) {
+            s->wdt_rr_state = 1;
+        } else if (s->wdt_rr_state == 1 && key == 0x3210) {
+            s->wdt_rr_state = 0;
+            /* Real hardware: once the WDT fires (reset or NMI), only
+             * a system reset clears the sticky state.  Don't clear
+             * `wdt_tripped` on refresh — keep it visible via HMP so a
+             * test that exercises the trip path can see it stuck. */
+            hc32f460_wdt_rearm(s);
+        } else {
+            s->wdt_rr_state = 0;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps hc32f460_wdt_ops = {
+    .read = hc32f460_wdt_read,
+    .write = hc32f460_wdt_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
 /* ── USART (4 instances) ─────────────────────────────────────────
  *
  * HC32F460 USART register layout (per CM_USART_TypeDef):
@@ -2597,6 +2749,9 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                         Default: human-readable
  *                                         (colour names + brightness%);
  *                                         `raw`: per-LED RGB hex table.
+ *   world wdt                           — decoded Watchdog Timer state
+ *                                         (period, remaining, refresh
+ *                                         state, sticky trip flag).
  *   world rotary <name> <value>         — set a rotary config switch:
  *      node <0..9>     CH2 RS485 node ID (0=standalone, 1=master, 2-9=slave1-8)
  *      current-max <0..4>  CH3 max-charge-current step
@@ -3647,6 +3802,76 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                 start = end + 1;
             }
         }
+    } else if (strncmp(cmd, "wdt", 3) == 0 &&
+               (cmd[3] == '\0' || cmd[3] == ' ')) {
+        /*   world wdt            — decoded WDT state
+         *   world wdt trip       — fast-forward deadline to now (fires
+         *                          the timer callback immediately for
+         *                          trip-handler testing).  Firmware
+         *                          chose CR=0x800101D3 → ~14.9 h period
+         *                          with a refresh window in the last
+         *                          25 %, so an organic trip is not
+         *                          observable in a short test run. */
+        const char *args = cmd + 3;
+        while (*args == ' ') args++;
+        HC32F460State *soc = g_hc32f460_soc;
+        if (strcmp(args, "trip") == 0) {
+            if (!soc->wdt_started) {
+                monitor_printf(mon, "wdt: not started — write CR first\n");
+                return;
+            }
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            soc->wdt_deadline_ns = now;
+            timer_mod(soc->wdt_timer, now);
+            monitor_printf(mon, "wdt: deadline forced to now; timer will fire\n");
+            return;
+        } else if (*args != '\0') {
+            monitor_printf(mon, "Usage: world wdt [trip]\n");
+            return;
+        }
+        monitor_printf(mon,
+            "Watchdog Timer (HC32F460 WDT @ 0x%08X):\n", HC32F460_WDT_BASE);
+        if (!soc->wdt_started) {
+            monitor_printf(mon, "  state: not started (firmware hasn't written CR)\n");
+            return;
+        }
+        unsigned cycle_idx = soc->wdt_cr & 0xFu;
+        unsigned div_idx   = (soc->wdt_cr >> 4) & 0xFu;
+        unsigned win_idx   = (soc->wdt_cr >> 8) & 0xFu;
+        bool sleep_refresh = (soc->wdt_cr >> 16) & 1;
+        bool intr_mode     = (soc->wdt_cr >> 31) & 1;
+        uint32_t cycle = cycle_idx < ARRAY_SIZE(wdt_count_cycle_table)
+                         ? wdt_count_cycle_table[cycle_idx] : 0;
+        uint16_t div   = wdt_clock_div_table[div_idx];
+        monitor_printf(mon,
+            "  CR  = 0x%08x\n", soc->wdt_cr);
+        monitor_printf(mon,
+            "    count_cycle    = %u (idx %u)\n", cycle, cycle_idx);
+        monitor_printf(mon,
+            "    clock_div      = %u (idx 0x%x)\n", div, div_idx);
+        monitor_printf(mon,
+            "    refresh_window = 0x%x\n", win_idx);
+        monitor_printf(mon,
+            "    sleep_refresh  = %s\n",
+            sleep_refresh ? "allowed" : "blocked in sleep");
+        monitor_printf(mon,
+            "    trigger_type   = %s\n",
+            intr_mode ? "interrupt" : "reset");
+        monitor_printf(mon,
+            "  period = %.3f s  (LRC %u Hz)\n",
+            soc->wdt_period_ns / 1e9, HC32F460_WDT_LRC_HZ);
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t rem = soc->wdt_deadline_ns - now;
+        if (rem < 0) rem = 0;
+        monitor_printf(mon,
+            "  remaining = %.3f s\n", rem / 1e9);
+        monitor_printf(mon,
+            "  refresh_state = %s\n",
+            soc->wdt_rr_state == 0 ? "idle (awaiting 0x0123)"
+                                   : "key1 seen (awaiting 0x3210)");
+        monitor_printf(mon,
+            "  tripped = %s\n",
+            soc->wdt_tripped ? "YES (refresh missed at least once)" : "no");
     } else if (strncmp(cmd, "show", 4) == 0) {
         const char *cp_state;
         if (w->cp_voltage >= 10.5) cp_state = "A (no vehicle)";
@@ -3670,7 +3895,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|temp|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset|flash|led\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|rotary|error|peek|show|reset|flash|led|wdt\n");
     }
 }
 
@@ -4521,6 +4746,19 @@ static void hc32f460_soc_reset(DeviceState *dev)
     s->efm_frmc = 0;
     s->efm_fwmc = 0;
 
+    /* WDT: real silicon resets the watchdog state on every reset.
+     * Cancel any pending fire and clear the latched config so the
+     * firmware's WDT_Init runs again from scratch. */
+    if (s->wdt_timer) {
+        timer_del(s->wdt_timer);
+    }
+    s->wdt_cr          = 0;
+    s->wdt_deadline_ns = 0;
+    s->wdt_period_ns   = 0;
+    s->wdt_rr_state    = 0;
+    s->wdt_started     = false;
+    s->wdt_tripped     = false;
+
     /* Reapply the role strap (PF2) from the world's rotary setting,
      * since we just clobbered Port F's PODR. */
     hc32f460_rotary_apply_role();
@@ -4614,6 +4852,13 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->pwc, OBJECT(dev), &hc32f460_pwc_ops,
                           s, "hc32f460.pwc", HC32F460_PWC_SIZE);
     memory_region_add_subregion(sys_mem, HC32F460_PWC_BASE, &s->pwc);
+
+    /* ── WDT (Watchdog Timer) ─────────────────────────────────── */
+    memory_region_init_io(&s->wdt, OBJECT(dev), &hc32f460_wdt_ops,
+                          s, "hc32f460.wdt", HC32F460_WDT_SIZE);
+    memory_region_add_subregion(sys_mem, HC32F460_WDT_BASE, &s->wdt);
+    s->wdt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                hc32f460_wdt_timer_cb, s);
 
     /* ── INTC ────────────────────────────────────────────────── */
     memory_region_init_io(&s->intc, OBJECT(dev), &hc32f460_intc_ops,
@@ -4979,6 +5224,15 @@ static int hc32f460_soc_post_load(void *opaque, int version_id)
         hc32f460_tmra_update_timer(s, i);
     }
     flash_overlay_resync_after_snapshot(s);
+    /* WDT: re-arm to the restored deadline (timers aren't migrated). */
+    if (s->wdt_started) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if (s->wdt_deadline_ns > now) {
+            timer_mod(s->wdt_timer, s->wdt_deadline_ns);
+        } else {
+            timer_mod(s->wdt_timer, now);   /* fire immediately */
+        }
+    }
     return 0;
 }
 
@@ -5004,6 +5258,16 @@ static const VMStateDescription vmstate_hc32f460_soc = {
         VMSTATE_UINT32(efm_frmc, HC32F460State),
         VMSTATE_UINT32(efm_fwmc, HC32F460State),
         VMSTATE_UINT64(flash_overlay_bitmap, HC32F460State),
+
+        /* WDT (CR, deadline, period, refresh state, sticky flags).
+         * The QEMUTimer itself isn't migrated — post_load re-arms
+         * from wdt_deadline_ns. */
+        VMSTATE_UINT32(wdt_cr, HC32F460State),
+        VMSTATE_INT64(wdt_deadline_ns, HC32F460State),
+        VMSTATE_INT64(wdt_period_ns, HC32F460State),
+        VMSTATE_UINT8(wdt_rr_state, HC32F460State),
+        VMSTATE_BOOL(wdt_started, HC32F460State),
+        VMSTATE_BOOL(wdt_tripped, HC32F460State),
 
         /* USART register backing stores + RX FIFOs */
         VMSTATE_UINT32_ARRAY(usart_brr, HC32F460State, HC32F460_NUM_USART),

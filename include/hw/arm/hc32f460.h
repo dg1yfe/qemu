@@ -52,6 +52,9 @@
 #define HC32F460_PWC_BASE       0x40048000      /* FCG0-FCG0PC */
 #define HC32F460_PWC_SIZE       0x20
 
+#define HC32F460_WDT_BASE       0x40049000      /* WDT_CR / SR / RR */
+#define HC32F460_WDT_SIZE       0x10
+
 #define HC32F460_SRAMC_BASE     0x40050800
 #define HC32F460_SRAMC_SIZE     0x20
 
@@ -273,6 +276,7 @@ struct HC32F460State {
     MemoryRegion gpio_cfg;      /* GPIO config: PSPCR + PCR/PFSR regs */
     MemoryRegion pwc;           /* PWC: FCG clock gates */
     MemoryRegion pwc_ctrl;      /* PWC: FPRC + power config */
+    MemoryRegion wdt;           /* WDT: Watchdog Timer (CR/SR/RR) */
     MemoryRegion usart[HC32F460_NUM_USART];
     MemoryRegion i2c[HC32F460_NUM_I2C];
 
@@ -291,6 +295,15 @@ struct HC32F460State {
     /* PWC backing stores */
     uint8_t pwc_regs[HC32F460_PWC_SIZE];
     uint8_t pwc_ctrl_regs[HC32F460_PWC_CTRL_SIZE];
+
+    /* WDT (Watchdog Timer) state — see "WDT" block in hc32f460.c */
+    uint32_t   wdt_cr;            /* full CR config word */
+    int64_t    wdt_deadline_ns;   /* absolute QEMU_CLOCK_VIRTUAL deadline */
+    int64_t    wdt_period_ns;     /* cached period from CR */
+    uint8_t    wdt_rr_state;      /* 0=idle, 1=saw key1 (0x0123) */
+    bool       wdt_started;       /* set after first non-zero CR write */
+    bool       wdt_tripped;       /* sticky: refresh missed at least once */
+    QEMUTimer *wdt_timer;
 
     /* EFM (Embedded Flash Memory) controller state.  Only FRMC and FWMC
      * have firmware-visible backing; FAPRT collapses into a single
