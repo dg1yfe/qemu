@@ -1212,8 +1212,11 @@ static const MemoryRegionOps hc32f460_pwc_ctrl_ops = {
  *   0x40049008  RR    16-bit  refresh "kick": write 0x0123, 0x3210
  *
  * Firmware path (WDT_Init = FUN_0001b540, WDT_Feed = FUN_0001b69c):
- * passes {CountCycle=3, ClockDiv=0x0D, RefreshWindow=1,
- *         SleepRefresh=0, TriggerType=1}, packed CR = 0x800101D3.
+ * passes WDT_Init params { CountCycle=3, ClockDiv=0x0D,
+ *   RefreshRange=1, LPMCount=stop, ExceptionType=RST } packed as
+ * CR = 0x800101D3.  Per the HC32 LL header bit definitions:
+ *   bit 16 (SLPOFF) = 1 → WDT stops counting in sleep mode
+ *   bit 31 (ITS)    = 1 → exception type = RESET (not interrupt)
  *
  *   period = 65536 counts × 8192 div / 10 000 Hz LRC ≈ 53.7 s
  *   refresh cadence from btn_task ≈ 20–100 ms → ~500× margin
@@ -1226,10 +1229,9 @@ static const MemoryRegionOps hc32f460_pwc_ctrl_ops = {
  *   - RR consumes the two-key 0x0123 → 0x3210 sequence; valid pair
  *     re-arms the timer and clears the sticky "tripped" flag.
  *   - On timeout we emit a LOG_GUEST_ERROR and set `wdt_tripped`
- *     but do NOT request a system reset — the firmware configures
- *     TriggerType=interrupt and a spurious reset during a paused
- *     debug session would be more disruptive than informative.
- *     `world wdt` exposes the state for inspection. */
+ *     but do NOT request a system reset.  Real silicon would
+ *     reset; we skip that to avoid disrupting paused debug
+ *     sessions.  `world wdt` exposes the state for inspection. */
 
 #define HC32F460_WDT_LRC_HZ 10000u
 
@@ -3940,8 +3942,11 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         unsigned cycle_idx = soc->wdt_cr & 0xFu;
         unsigned div_idx   = (soc->wdt_cr >> 4) & 0xFu;
         unsigned win_idx   = (soc->wdt_cr >> 8) & 0xFu;
-        bool sleep_refresh = (soc->wdt_cr >> 16) & 1;
-        bool intr_mode     = (soc->wdt_cr >> 31) & 1;
+        /* Per HC32F460 datasheet + hc32_ll_wdt.h:
+         *   bit 16 SLPOFF: 0 = count in sleep, 1 = stop in sleep
+         *   bit 31 ITS:    0 = exception triggers interrupt, 1 = reset */
+        bool slpoff_stop  = (soc->wdt_cr >> 16) & 1;
+        bool its_reset    = (soc->wdt_cr >> 31) & 1;
         uint32_t cycle = cycle_idx < ARRAY_SIZE(wdt_count_cycle_table)
                          ? wdt_count_cycle_table[cycle_idx] : 0;
         uint16_t div   = wdt_clock_div_table[div_idx];
@@ -3954,11 +3959,12 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         monitor_printf(mon,
             "    refresh_window = 0x%x\n", win_idx);
         monitor_printf(mon,
-            "    sleep_refresh  = %s\n",
-            sleep_refresh ? "allowed" : "blocked in sleep");
+            "    sleep_mode     = %s\n",
+            slpoff_stop ? "stop counting in sleep"
+                        : "continue counting in sleep");
         monitor_printf(mon,
             "    trigger_type   = %s\n",
-            intr_mode ? "interrupt" : "reset");
+            its_reset ? "reset" : "interrupt");
         monitor_printf(mon,
             "  period = %.3f s  (LRC %u Hz)\n",
             soc->wdt_period_ns / 1e9, HC32F460_WDT_LRC_HZ);
