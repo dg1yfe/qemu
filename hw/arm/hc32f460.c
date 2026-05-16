@@ -4978,6 +4978,10 @@ static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
     s->wdt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                 hc32f460_wdt_timer_cb, s);
 
+    /* DWT cycle counter is modelled inside armv7m.c (architecture
+     * feature, not an HC32F460 peripheral).  See dwt-cyccnt block
+     * in hw/arm/armv7m.c. */
+
     /* ── INTC ────────────────────────────────────────────────── */
     memory_region_init_io(&s->intc, OBJECT(dev), &hc32f460_intc_ops,
                           s, "hc32f460.intc", HC32F460_INTC_SIZE);
