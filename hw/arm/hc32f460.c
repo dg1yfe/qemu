@@ -2804,6 +2804,14 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *   world peek                          — read firmware globals (app_state,
  *                                         RMS, CP, power, charge time, ...)
  *                                         from the binary's RAM
+ *   world reimpl                        — sibling of `peek` that reads the
+ *                                         C re-implementation in firmware/src/
+ *                                         at its linker-assigned symbol
+ *                                         addresses (use this when running
+ *                                         build-arm/wallbox_fw; addresses
+ *                                         hard-coded inside, re-derive from
+ *                                         `arm-none-eabi-nm wallbox_fw` if
+ *                                         the build's .bss layout changes)
  *   world dwinlog on|off                — toggle USART4 DWIN frame decoder
  *                                         (decoded frames printed to stderr)
  *   world error set|clear <N>           — directly inject/clear ERROR N
@@ -3642,6 +3650,128 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         monitor_printf(mon, "  charge step sw2  = %u\n", charge_step);
         monitor_printf(mon, "  smartmeter addr  = %u\n", smartmeter_addr);
         monitor_printf(mon, "  max charge A     = %u\n", max_current);
+    } else if (strncmp(cmd, "reimpl", 6) == 0) {
+        /* `world reimpl` — sibling of `world peek` for the C
+         * re-implementation in firmware/src/.  The peek above reads
+         * the original firmware's RAM layout (0x1FFF8xxx etc); for
+         * our re-impl the linker assigns different addresses, so
+         * peek's numbers are all bogus zeros there.
+         *
+         * Addresses below are pulled from
+         *   `arm-none-eabi-nm build-arm/wallbox_fw`
+         * against the current re-impl build.  They drift when
+         * .bss/.data layout changes — re-derive from the ELF if you
+         * see suspicious zeros.  Last refresh: 2026-05 build that
+         * lands plug-in → CHARGING_SLAVE end-to-end.
+         */
+        uint32_t app_state = 0, app_subcode = 0, handler_ptr = 0;
+        uint32_t error_active = 0, error_hist = 0, tick_ms = 0;
+        uint32_t timer5 = 0;
+        uint8_t  cp_pilot_state = 0, phase_mode = 0;
+        uint8_t  cover_state = 0, estop_state = 0;
+        uint8_t  rfid_auth_enabled = 0, max_current_A = 0;
+        uint8_t  rfid_enrolled_uid[10] = {0};
+        uint8_t  rfid_last_uid[10]     = {0};
+        float    u_l1 = 0, u_l2 = 0, u_l3 = 0;
+        float    i_l1 = 0, i_l2 = 0, i_l3 = 0;
+        float    active_power = 0;
+
+#define R(addr, var) address_space_read(&address_space_memory, (addr), \
+        MEMTXATTRS_UNSPECIFIED, &(var), sizeof(var))
+        R(0x200008ec, app_state);
+        R(0x20000928, app_subcode);
+        R(0x200000f0, handler_ptr);
+        R(0x200008f4, error_active);
+        R(0x200008f8, error_hist);
+        R(0x20001378, tick_ms);          /* FreeRTOS xTickCount @ 1 kHz */
+        R(0x20000938, timer5);
+        R(0x2000009d, cp_pilot_state);
+        R(0x20000900, phase_mode);
+        R(0x20000b4d, cover_state);
+        R(0x20000b4e, estop_state);
+        R(0x2000009c, rfid_auth_enabled);
+        R(0x200000ec, max_current_A);
+        R(0x20000b28, rfid_last_uid);
+        R(0x20000b34, rfid_enrolled_uid);
+        R(0x20000960, u_l1);
+        R(0x20000964, u_l2);
+        R(0x20000968, u_l3);
+        R(0x2000096c, i_l1);
+        R(0x20000970, i_l2);
+        R(0x20000974, i_l3);
+        R(0x20000978, active_power);
+#undef R
+
+        const char *state_name = "?";
+        switch (app_state) {
+        case  0: state_name = "IDLE_RESET";        break;
+        case  1: state_name = "VEHICLE_CONN";      break;
+        case  2: state_name = "CURRENT_CTRL";      break;
+        case  3: state_name = "EMERGENCY_STOP";    break;
+        case  4: state_name = "AUTH_CHECK";        break;
+        case  5: state_name = "AUTH_SECONDARY";    break;
+        case  6: state_name = "CHARGING_ACTIVE";   break;
+        case  7: state_name = "CHARGING_SLAVE";    break;
+        case  8: state_name = "CHARGE_STOP_PEND";  break;
+        case  9: state_name = "SLAVE_STOP";        break;
+        case 10: state_name = "CHARGE_COMPLETE";   break;
+        case 11: state_name = "CONFIG_MENU";       break;
+        case 12: state_name = "SERVICE_MENU";      break;
+        case 13: state_name = "FIRMWARE_UPDATE";   break;
+        case 14: state_name = "RFID_AUTH_TOGGLE";  break;
+        case 15: state_name = "RFID_ENROLL";       break;
+        }
+        const char *cp_label = "?";
+        switch (cp_pilot_state) {
+        case 0x0C: cp_label = "A (no vehicle)"; break;
+        case 0x09: cp_label = "B (connected)";  break;
+        case 0x06: cp_label = "C (charging)";   break;
+        case 0xF4: cp_label = "SETTLING";       break;
+        case 0xFF: cp_label = "FAULT";          break;
+        }
+        const char *phase_label = "?";
+        switch (phase_mode) {
+        case 0: phase_label = "no voltage / detecting"; break;
+        case 1: phase_label = "3-phase 400V";           break;
+        case 2: phase_label = "1-phase 230V";           break;
+        case 3: phase_label = "mixed";                  break;
+        case 4: phase_label = "single (L1 only)";       break;
+        }
+
+        monitor_printf(mon, "Re-impl firmware state (from build-arm/wallbox_fw symbol addrs):\n");
+        monitor_printf(mon, "  app_state         = %u %s (subcode=%u, handler=0x%08X)\n",
+                       app_state, state_name, app_subcode, handler_ptr);
+        monitor_printf(mon, "  xTickCount        = %u ms (0x%08X)\n",
+                       tick_ms, tick_ms);
+        monitor_printf(mon, "  transition_timer5 = %u ms (Δ to tick = %d ms)\n",
+                       timer5, (int)(tick_ms - timer5));
+        monitor_printf(mon, "  error_flags       = active 0x%08X  historical 0x%08X\n",
+                       error_active, error_hist);
+        monitor_printf(mon, "  cover_state       = %u%s  estop_state = %u%s\n",
+                       cover_state, cover_state == 4 ? " (TRIPPED)" : "",
+                       estop_state, estop_state == 4 ? " (TRIPPED)" : "");
+        monitor_printf(mon, "  phase_mode        = %u (%s)\n",
+                       phase_mode, phase_label);
+        monitor_printf(mon, "\n");
+        monitor_printf(mon, "CP pilot (decoded):\n");
+        monitor_printf(mon, "  state = 0x%02X (%s)\n", cp_pilot_state, cp_label);
+        monitor_printf(mon, "\n");
+        monitor_printf(mon, "RMS measurement:\n");
+        monitor_printf(mon, "  U_L1/L2/L3        = %6.1f / %6.1f / %6.1f V\n",
+                       u_l1, u_l2, u_l3);
+        monitor_printf(mon, "  I_L1/L2/L3        = %6.2f / %6.2f / %6.2f A\n",
+                       i_l1, i_l2, i_l3);
+        monitor_printf(mon, "  active_power      = %.1f W\n", active_power);
+        monitor_printf(mon, "\n");
+        monitor_printf(mon, "Config / RFID:\n");
+        monitor_printf(mon, "  max_charge_A      = %u\n", max_current_A);
+        monitor_printf(mon, "  rfid_auth_enabled = %u\n", rfid_auth_enabled);
+        monitor_printf(mon, "  enrolled UID      = ");
+        for (int i = 0; i < 10; i++) monitor_printf(mon, "%02X", rfid_enrolled_uid[i]);
+        monitor_printf(mon, "\n");
+        monitor_printf(mon, "  last-seen UID     = ");
+        for (int i = 0; i < 10; i++) monitor_printf(mon, "%02X", rfid_last_uid[i]);
+        monitor_printf(mon, "\n");
     } else if (strncmp(cmd, "eeprom", 6) == 0) {
         /* Decoded dump of the AT24C02 image that backs the firmware's
          * persistent config (96 used bytes of 256, two-copy redundant
@@ -4003,7 +4133,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "Unknown subcommand: %s\n", cmd);
         monitor_printf(mon, "Usage: world voltage|current|temp|pe|"
-                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|estop|rotary|error|peek|show|reset|flash|led|wdt\n");
+                       "connect|disconnect|charge|stop|fault|rfid|eeprom|cover|button|select|estop|rotary|error|peek|reimpl|show|reset|flash|led|wdt\n");
     }
 }
 
