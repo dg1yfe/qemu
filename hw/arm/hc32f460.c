@@ -3683,7 +3683,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         R(0x200000f0, handler_ptr);
         R(0x200008f4, error_active);
         R(0x200008f8, error_hist);
-        R(0x20001378, tick_ms);          /* FreeRTOS xTickCount @ 1 kHz */
+        R(0x200013bc, tick_ms);          /* FreeRTOS xTickCount @ 1 kHz */
         R(0x20000938, timer5);
         R(0x2000009d, cp_pilot_state);
         R(0x20000900, phase_mode);
