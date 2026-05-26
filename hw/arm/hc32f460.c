@@ -3707,6 +3707,52 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             return;
         }
 
+        /* Subcommand dispatch.  `world reimpl` with no args (or "show")
+         * dumps the live state; `world reimpl error set|clear <N>`
+         * writes the re-impl's g_error_flags_active to exercise the
+         * ERROR_N → CONFIG_MENU (state 11) path that `world error set`
+         * can't reach (that HMP targets the original firmware's RAM
+         * at 0x1FFF8340, not the re-impl's). */
+        const char *args = cmd + 6;
+        while (*args == ' ') args++;
+        if (strncmp(args, "error", 5) == 0 &&
+            (args[5] == ' ' || args[5] == '\0')) {
+            const char *eargs = args + 5;
+            while (*eargs == ' ') eargs++;
+            int n = 0;
+            char op[8] = {0};
+            if (sscanf(eargs, "%7s %d", op, &n) < 1 ||
+                (strcmp(op, "reset") != 0 &&
+                 (n < 1 || n > 32))) {
+                monitor_printf(mon,
+                    "Usage: world reimpl error <set|clear> <1..32>\n"
+                    "       world reimpl error reset\n"
+                    "ERROR N maps to bit (N-1) in g_error_flags_active.\n");
+                return;
+            }
+            uint32_t flags = 0;
+            address_space_read(&address_space_memory, st.p_error_flags_active,
+                               MEMTXATTRS_UNSPECIFIED, &flags, sizeof(flags));
+            uint32_t before = flags;
+            if (strcmp(op, "set") == 0) {
+                flags |=  (1u << (n - 1));
+            } else if (strcmp(op, "clear") == 0) {
+                flags &= ~(1u << (n - 1));
+            } else if (strcmp(op, "reset") == 0) {
+                flags = 0;
+            } else {
+                monitor_printf(mon, "Unknown error op: %s\n", op);
+                return;
+            }
+            address_space_write(&address_space_memory, st.p_error_flags_active,
+                                MEMTXATTRS_UNSPECIFIED, &flags, sizeof(flags));
+            monitor_printf(mon,
+                "re-impl error_flags: 0x%08X → 0x%08X (op=%s, ERROR %d)\n",
+                before, flags, op, n);
+            return;
+        }
+        /* fall through to state dump for empty / "show" / unknown args */
+
         uint32_t app_state = 0, app_subcode = 0, handler_ptr = 0;
         uint32_t error_active = 0, error_hist = 0, tick_ms = 0;
         uint32_t timer5 = 0;
