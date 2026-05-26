@@ -2805,13 +2805,14 @@ static void eeprom_refresh_checksums(AT24C02State *eep)
  *                                         RMS, CP, power, charge time, ...)
  *                                         from the binary's RAM
  *   world reimpl                        — sibling of `peek` that reads the
- *                                         C re-implementation in firmware/src/
- *                                         at its linker-assigned symbol
- *                                         addresses (use this when running
- *                                         build-arm/wallbox_fw; addresses
- *                                         hard-coded inside, re-derive from
- *                                         `arm-none-eabi-nm wallbox_fw` if
- *                                         the build's .bss layout changes)
+ *                                         C re-implementation in firmware/src/.
+ *                                         Discovers all addresses via the
+ *                                         `.reimpl_symtab` section the
+ *                                         firmware exports at flash 0x76020
+ *                                         (magic "PMER" + version + pointer
+ *                                         table — see
+ *                                         firmware/src/debug/reimpl_symtab.c).
+ *                                         Robust across re-impl rebuilds.
  *   world dwinlog on|off                — toggle USART4 DWIN frame decoder
  *                                         (decoded frames printed to stderr)
  *   world error set|clear <N>           — directly inject/clear ERROR N
@@ -3655,15 +3656,57 @@ void hmp_world(Monitor *mon, const QDict *qdict)
          * re-implementation in firmware/src/.  The peek above reads
          * the original firmware's RAM layout (0x1FFF8xxx etc); for
          * our re-impl the linker assigns different addresses, so
-         * peek's numbers are all bogus zeros there.
+         * peek's numbers are bogus zeros there.
          *
-         * Addresses below are pulled from
-         *   `arm-none-eabi-nm build-arm/wallbox_fw`
-         * against the current re-impl build.  They drift when
-         * .bss/.data layout changes — re-derive from the ELF if you
-         * see suspicious zeros.  Last refresh: 2026-05 build that
-         * lands plug-in → CHARGING_SLAVE end-to-end.
-         */
+         * The re-impl publishes a const symbol table at flash 0x76020
+         * (see firmware/src/debug/reimpl_symtab.c + linker section
+         * `.reimpl_symtab`) with magic "PMER" + version + pointers to
+         * every global we want to inspect.  Read the table once, then
+         * dereference each pointer — survives any .bss/.data shuffle
+         * across re-impl rebuilds without HMP edits. */
+#define REIMPL_SYMTAB_FLASH_ADDR  0x00076020u
+#define REIMPL_SYMTAB_MAGIC       0x52454D50u   /* "PMER" little-endian */
+        struct __attribute__((packed)) {
+            uint32_t magic;
+            uint16_t version;
+            uint16_t struct_size;
+            uint32_t p_app_state_current;
+            uint32_t p_app_state_subcode;
+            uint32_t p_state_handler_ptr;
+            uint32_t p_error_flags_active;
+            uint32_t p_error_flags_historical;
+            uint32_t p_cover_channel_state;
+            uint32_t p_estop_channel_state;
+            uint32_t p_state_transition_timer5;
+            uint32_t p_cp_pilot_state;
+            uint32_t p_phase_mode_detected;
+            uint32_t p_rfid_auth_enabled;
+            uint32_t p_max_charge_current_A;
+            uint32_t p_rfid_last_uid;
+            uint32_t p_rfid_enrolled_uid;
+            uint32_t p_u_rms_l1;
+            uint32_t p_u_rms_l2;
+            uint32_t p_u_rms_l3;
+            uint32_t p_i_rms_l1;
+            uint32_t p_i_rms_l2;
+            uint32_t p_i_rms_l3;
+            uint32_t p_active_power_w;
+            uint32_t p_tick_count;
+        } st;
+
+        if (address_space_read(&address_space_memory,
+                               REIMPL_SYMTAB_FLASH_ADDR,
+                               MEMTXATTRS_UNSPECIFIED,
+                               &st, sizeof(st)) != MEMTX_OK ||
+            st.magic != REIMPL_SYMTAB_MAGIC) {
+            monitor_printf(mon,
+                "Re-impl symbol table not found at 0x%08X (magic mismatch).\n"
+                "Run `arm-none-eabi-objdump -s -j .reimpl_symtab build-arm/wallbox_fw`\n"
+                "to verify the section was linked; rebuild if missing.\n",
+                REIMPL_SYMTAB_FLASH_ADDR);
+            return;
+        }
+
         uint32_t app_state = 0, app_subcode = 0, handler_ptr = 0;
         uint32_t error_active = 0, error_hist = 0, tick_ms = 0;
         uint32_t timer5 = 0;
@@ -3676,31 +3719,33 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         float    i_l1 = 0, i_l2 = 0, i_l3 = 0;
         float    active_power = 0;
 
-#define R(addr, var) address_space_read(&address_space_memory, (addr), \
+#define R(p, var) address_space_read(&address_space_memory, (p), \
         MEMTXATTRS_UNSPECIFIED, &(var), sizeof(var))
-        R(0x200008ec, app_state);
-        R(0x20000928, app_subcode);
-        R(0x200000f0, handler_ptr);
-        R(0x200008f4, error_active);
-        R(0x200008f8, error_hist);
-        R(0x200013bc, tick_ms);          /* FreeRTOS xTickCount @ 1 kHz */
-        R(0x20000938, timer5);
-        R(0x2000009d, cp_pilot_state);
-        R(0x20000900, phase_mode);
-        R(0x20000b4d, cover_state);
-        R(0x20000b4e, estop_state);
-        R(0x2000009c, rfid_auth_enabled);
-        R(0x200000ec, max_current_A);
-        R(0x20000b28, rfid_last_uid);
-        R(0x20000b34, rfid_enrolled_uid);
-        R(0x20000960, u_l1);
-        R(0x20000964, u_l2);
-        R(0x20000968, u_l3);
-        R(0x2000096c, i_l1);
-        R(0x20000970, i_l2);
-        R(0x20000974, i_l3);
-        R(0x20000978, active_power);
+        R(st.p_app_state_current,       app_state);
+        R(st.p_app_state_subcode,       app_subcode);
+        R(st.p_state_handler_ptr,       handler_ptr);
+        R(st.p_error_flags_active,      error_active);
+        R(st.p_error_flags_historical,  error_hist);
+        R(st.p_tick_count,              tick_ms);
+        R(st.p_state_transition_timer5, timer5);
+        R(st.p_cp_pilot_state,          cp_pilot_state);
+        R(st.p_phase_mode_detected,     phase_mode);
+        R(st.p_cover_channel_state,     cover_state);
+        R(st.p_estop_channel_state,     estop_state);
+        R(st.p_rfid_auth_enabled,       rfid_auth_enabled);
+        R(st.p_max_charge_current_A,    max_current_A);
+        R(st.p_rfid_last_uid,           rfid_last_uid);
+        R(st.p_rfid_enrolled_uid,       rfid_enrolled_uid);
+        R(st.p_u_rms_l1,                u_l1);
+        R(st.p_u_rms_l2,                u_l2);
+        R(st.p_u_rms_l3,                u_l3);
+        R(st.p_i_rms_l1,                i_l1);
+        R(st.p_i_rms_l2,                i_l2);
+        R(st.p_i_rms_l3,                i_l3);
+        R(st.p_active_power_w,          active_power);
 #undef R
+#undef REIMPL_SYMTAB_FLASH_ADDR
+#undef REIMPL_SYMTAB_MAGIC
 
         const char *state_name = "?";
         switch (app_state) {
