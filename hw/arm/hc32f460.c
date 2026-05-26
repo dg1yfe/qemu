@@ -3678,6 +3678,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             uint32_t p_cover_channel_state;
             uint32_t p_estop_channel_state;
             uint32_t p_state_transition_timer5;
+            uint32_t p_state_transition_timer4;       /* v2+ */
             uint32_t p_cp_pilot_state;
             uint32_t p_phase_mode_detected;
             uint32_t p_rfid_auth_enabled;
@@ -3751,9 +3752,57 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                 before, flags, op, n);
             return;
         }
+        if (strncmp(args, "fastforward", 11) == 0 &&
+            (args[11] == ' ' || args[11] == '\0')) {
+            /* Back-date g_state_transition_timer4 so auth_check's
+             * 15-min (900 000 ms) idle-timeout fires immediately,
+             * which transitions IDLE → AUTH_CHECK → VEHICLE_CONNECTED
+             * (state 1) → relay_enable_charging → CURRENT_CTRL
+             * (state 2).  Requires re-impl symtab version >= 2.
+             *
+             * Default jump = 900 001 ms (one ms past the threshold)
+             * so the next auth_check tick takes the branch. */
+            if (st.version < 2u || st.struct_size < (offsetof(typeof(st), p_state_transition_timer4) + 4u)) {
+                monitor_printf(mon,
+                    "Re-impl symtab version %u doesn't expose timer4 "
+                    "(need v2+).  Rebuild firmware/.\n", st.version);
+                return;
+            }
+            const char *fargs = args + 11;
+            while (*fargs == ' ') fargs++;
+            uint32_t back_ms = 900001u;   /* default */
+            if (*fargs != '\0') {
+                unsigned long parsed;
+                if (sscanf(fargs, "%lu", &parsed) != 1) {
+                    monitor_printf(mon,
+                        "Usage: world reimpl fastforward [<back_ms>]\n"
+                        "       (default 900001 ms = 15 min + 1 s)\n");
+                    return;
+                }
+                back_ms = (uint32_t)parsed;
+            }
+            uint32_t tick = 0, timer4 = 0;
+            address_space_read(&address_space_memory, st.p_tick_count,
+                               MEMTXATTRS_UNSPECIFIED, &tick, sizeof(tick));
+            timer4 = tick - back_ms;
+            address_space_write(&address_space_memory,
+                                st.p_state_transition_timer4,
+                                MEMTXATTRS_UNSPECIFIED,
+                                &timer4, sizeof(timer4));
+            monitor_printf(mon,
+                "fastforward: g_state_transition_timer4 = 0x%08X "
+                "(now-%u ms)\n", timer4, back_ms);
+            return;
+        }
         /* fall through to state dump for empty / "show" / unknown args */
 
-        uint32_t app_state = 0, app_subcode = 0, handler_ptr = 0;
+        /* app_state is uint16_t (volatile g_app_state_current) — reading
+         * 4 bytes here picks up adjacent unrelated globals in the high
+         * 16 bits and confuses the state-name switch.  Match the real
+         * sizes for everything. */
+        uint16_t app_state = 0;
+        uint8_t  app_subcode = 0;
+        uint32_t handler_ptr = 0;
         uint32_t error_active = 0, error_hist = 0, tick_ms = 0;
         uint32_t timer5 = 0;
         uint8_t  cp_pilot_state = 0, phase_mode = 0;
