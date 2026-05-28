@@ -3679,6 +3679,7 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             uint32_t p_estop_channel_state;
             uint32_t p_state_transition_timer5;
             uint32_t p_state_transition_timer4;       /* v2+ */
+            uint32_t p_usb_connection_state;          /* v3+ */
             uint32_t p_cp_pilot_state;
             uint32_t p_phase_mode_detected;
             uint32_t p_rfid_auth_enabled;
@@ -3792,6 +3793,38 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             monitor_printf(mon,
                 "fastforward: g_state_transition_timer4 = 0x%08X "
                 "(now-%u ms)\n", timer4, back_ms);
+            return;
+        }
+        if (strncmp(args, "usb", 3) == 0 &&
+            (args[3] == ' ' || args[3] == '\0')) {
+            /* Fake the USB-stick-attached signal for the
+             * service_menu → firmware_update_trigger (state 13)
+             * branch.  Sets g_usb_connection_state to 0 or 1.
+             * Requires re-impl symtab version >= 3. */
+            if (st.version < 3u || st.struct_size <
+                (offsetof(typeof(st), p_usb_connection_state) + 4u)) {
+                monitor_printf(mon,
+                    "Re-impl symtab version %u doesn't expose "
+                    "usb_connection_state (need v3+).  Rebuild firmware/.\n",
+                    st.version);
+                return;
+            }
+            const char *uargs = args + 3;
+            while (*uargs == ' ') uargs++;
+            uint8_t val;
+            if (strcmp(uargs, "on") == 0)        val = 1u;
+            else if (strcmp(uargs, "off") == 0)  val = 0u;
+            else {
+                monitor_printf(mon,
+                    "Usage: world reimpl usb <on|off>\n");
+                return;
+            }
+            address_space_write(&address_space_memory,
+                                st.p_usb_connection_state,
+                                MEMTXATTRS_UNSPECIFIED,
+                                &val, sizeof(val));
+            monitor_printf(mon,
+                "g_usb_connection_state = %u\n", val);
             return;
         }
         /* fall through to state dump for empty / "show" / unknown args */
