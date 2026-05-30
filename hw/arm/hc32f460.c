@@ -3680,6 +3680,11 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             uint32_t p_state_transition_timer5;
             uint32_t p_state_transition_timer4;       /* v2+ */
             uint32_t p_usb_connection_state;          /* v3+ */
+            uint32_t p_sw2_current_ceiling_A;         /* v4+ */
+            uint32_t p_cp_iset_from_smartmeter_A;     /* v4+ */
+            uint32_t p_net485_assigned_current_A;     /* v4+ */
+            uint32_t p_cp_charge_current_setpoint;    /* v4+ */
+            uint32_t p_user_current_limit_A;          /* v4+ */
             uint32_t p_cp_pilot_state;
             uint32_t p_phase_mode_detected;
             uint32_t p_rfid_auth_enabled;
@@ -3843,6 +3848,11 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         uint8_t  rfid_auth_enabled = 0, max_current_A = 0;
         uint8_t  rfid_enrolled_uid[10] = {0};
         uint8_t  rfid_last_uid[10]     = {0};
+        uint8_t  sw2_ceiling_A = 0, smartmeter_iset_A = 0;
+        uint8_t  net485_assigned_A = 0, cp_setpoint_A = 0;
+        uint8_t  user_limit_A = 0;
+        bool     have_arbitration = (st.version >= 4u &&
+                 st.struct_size >= (offsetof(typeof(st), p_user_current_limit_A) + 4u));
         float    u_l1 = 0, u_l2 = 0, u_l3 = 0;
         float    i_l1 = 0, i_l2 = 0, i_l3 = 0;
         float    active_power = 0;
@@ -3871,6 +3881,13 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         R(st.p_i_rms_l2,                i_l2);
         R(st.p_i_rms_l3,                i_l3);
         R(st.p_active_power_w,          active_power);
+        if (have_arbitration) {
+            R(st.p_sw2_current_ceiling_A,      sw2_ceiling_A);
+            R(st.p_cp_iset_from_smartmeter_A,  smartmeter_iset_A);
+            R(st.p_net485_assigned_current_A,  net485_assigned_A);
+            R(st.p_cp_charge_current_setpoint, cp_setpoint_A);
+            R(st.p_user_current_limit_A,       user_limit_A);
+        }
 #undef R
 #undef REIMPL_SYMTAB_FLASH_ADDR
 #undef REIMPL_SYMTAB_MAGIC
@@ -3936,6 +3953,43 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                        i_l1, i_l2, i_l3);
         monitor_printf(mon, "  active_power      = %.1f W\n", active_power);
         monitor_printf(mon, "\n");
+        if (have_arbitration) {
+            /* Identify which of the four inputs is currently binding
+             * the setpoint — useful when chasing why a charge is
+             * stuck at, say, 9 A when the smart-meter said 20 A.  All
+             * four are in amps; the minimum wins (modulo the special
+             * 0x20 = 32 A "unlimited" default that means "no opinion"
+             * for the smartmeter/net485 inputs). */
+            /* Arbitration is an unconditional min of the four inputs
+             * (see arbitrate_charge_current in src/app/arbitration.c) —
+             * the smallest one is the binding constraint that pins the
+             * setpoint.  We flag which input wins so it's obvious why
+             * the setpoint is where it is. */
+            const char *binding = "—";
+            uint8_t min_val = 0xFF;
+            struct { const char *name; uint8_t val; } inputs[] = {
+                { "sw2_ceiling",      sw2_ceiling_A     },
+                { "user_limit",       user_limit_A      },
+                { "smartmeter_iset",  smartmeter_iset_A },
+                { "net485_assigned",  net485_assigned_A },
+            };
+            for (size_t i = 0; i < sizeof(inputs)/sizeof(inputs[0]); i++) {
+                if (inputs[i].val <= min_val) {
+                    min_val = inputs[i].val;
+                    binding = inputs[i].name;
+                }
+            }
+            monitor_printf(mon, "Current arbitration (min wins):\n");
+            monitor_printf(mon, "  sw2_ceiling       = %u A\n", sw2_ceiling_A);
+            monitor_printf(mon, "  user_limit        = %u A\n", user_limit_A);
+            monitor_printf(mon, "  smartmeter_iset   = %u A%s\n", smartmeter_iset_A,
+                           smartmeter_iset_A == 0x20 ? "  (default — no Gate485 frames yet)" : "");
+            monitor_printf(mon, "  net485_assigned   = %u A%s\n", net485_assigned_A,
+                           net485_assigned_A == 0x20 ? "  (default — no Net485 master polls yet)" : "");
+            monitor_printf(mon, "  → setpoint        = %u A  (binding: %s)\n",
+                           cp_setpoint_A, binding);
+            monitor_printf(mon, "\n");
+        }
         monitor_printf(mon, "Config / RFID:\n");
         monitor_printf(mon, "  max_charge_A      = %u\n", max_current_A);
         monitor_printf(mon, "  rfid_auth_enabled = %u\n", rfid_auth_enabled);
