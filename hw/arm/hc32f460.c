@@ -5242,6 +5242,28 @@ static void hc32f460_soc_reset(DeviceState *dev)
     s->world.prev_v_l1_raw    = WORLD_ADC_MIDPOINT;
     s->world.zc_sample_count  = 0;
     s->world.zc_capture_value = 0;
+
+    /* Real-silicon NVIC SYSRESETREQ resets all peripherals (RAM is
+     * preserved but peripheral state isn't).  Without this, an
+     * APP-configured ADC→DMA pipeline (CH0 DAR=&s_adc_dma_buf) keeps
+     * firing after the soft reset and writes ADC samples into RAM
+     * that the bootloader now owns — corrupting FATFS fs->win when
+     * it happens to land at the same address.  Reset DMA, AOS, and
+     * stop any running TMRA timers. */
+    memset(s->dma_regs, 0, sizeof(s->dma_regs));
+    memset(s->aos_regs, 0, sizeof(s->aos_regs));
+    memset(s->tmra_regs, 0, sizeof(s->tmra_regs));
+    for (int i = 0; i < HC32F460_NUM_TMRA; i++) {
+        if (s->tmra_timer[i]) {
+            timer_del(s->tmra_timer[i]);
+        }
+    }
+    memset(s->tmr6_regs, 0, sizeof(s->tmr6_regs));
+    for (int i = 0; i < HC32F460_NUM_TMR6; i++) {
+        if (s->tmr6_timer[i]) {
+            timer_del(s->tmr6_timer[i]);
+        }
+    }
 }
 
 static void hc32f460_soc_realize(DeviceState *dev, Error **errp)
