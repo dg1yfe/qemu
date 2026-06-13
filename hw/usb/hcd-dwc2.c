@@ -612,17 +612,31 @@ static void dwc2_signal_attach(DWC2State *s)
 
     assert(port->dev->speed <= USB_SPEED_HIGH);
     trace_usb_dwc2_attach_speed(speeds[port->dev->speed]);
-    s->hprt0 &= ~HPRT0_SPD_MASK;
+    s->hprt0 &= ~(HPRT0_SPD_MASK | HPRT0_LNSTS_MASK);
 
+    /* Set HPRT0.LNSTS to the bus-idle physical-line pattern for the
+     * connected device's speed.  Without this the HC32 USB host
+     * stack's `host_driver_getdmdpstate` poll loop in
+     * usb_host_mainprocess (state HOST_DEV_CONNECTED) never sees a
+     * non-zero value and blocks forever waiting for "DP/DM stable".
+     *
+     * Full-speed idle: DP = H, DM = L → LNSTS = 0b01
+     * Low-speed idle:  DP = L, DM = H → LNSTS = 0b10
+     * (High-speed runs the SE0 → chirp sequence; report 0b01 here so
+     * the host sees something stable; HS-specific stacks negotiate
+     * via PHY state machine and shouldn't read LNSTS directly.) */
     switch (port->dev->speed) {
     case USB_SPEED_LOW:
         s->hprt0 |= HPRT0_SPD_LOW_SPEED << HPRT0_SPD_SHIFT;
+        s->hprt0 |= 0x2u << HPRT0_LNSTS_SHIFT;        /* DP=L, DM=H */
         break;
     case USB_SPEED_FULL:
         s->hprt0 |= HPRT0_SPD_FULL_SPEED << HPRT0_SPD_SHIFT;
+        s->hprt0 |= 0x1u << HPRT0_LNSTS_SHIFT;        /* DP=H, DM=L */
         break;
     case USB_SPEED_HIGH:
         s->hprt0 |= HPRT0_SPD_HIGH_SPEED << HPRT0_SPD_SHIFT;
+        s->hprt0 |= 0x1u << HPRT0_LNSTS_SHIFT;
         hispd = 1;
         break;
     }
