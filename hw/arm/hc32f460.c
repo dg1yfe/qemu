@@ -5264,16 +5264,6 @@ static void hc32f460_soc_reset(DeviceState *dev)
             timer_del(s->tmr6_timer[i]);
         }
     }
-
-    /* USBFS (DWC2 host).  The DWC2 model implements proper
-     * resettable phases (dwc2_reset_enter/hold/exit), but our SOC
-     * uses legacy reset, which does NOT propagate to child
-     * Resettable devices — so HPRT0.PrtPwr and the channel/FIFO
-     * state survive `world reset` unless we explicitly drive the
-     * child's reset.  Trigger it now so the firmware's USB host
-     * stack sees a cold-boot-equivalent controller after every
-     * soft reset.  Found via tools/world_reset_canary.py. */
-    device_cold_reset(DEVICE(&s->usbfs));
 }
 
 static void hc32f460_soc_realize(DeviceState *dev, Error **errp)

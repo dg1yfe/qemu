@@ -21,4 +21,3 @@ GTAGS
 *.patch
 *.gcov
 .DS_Store
-eeprom.bin
