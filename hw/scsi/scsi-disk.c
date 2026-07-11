@@ -1428,6 +1428,18 @@ static int scsi_disk_emulate_mode_sense(SCSIDiskReq *r, uint8_t *outbuf)
 
     buflen = p - outbuf;
     /*
+     * If the requested transfer length is smaller than what we generated,
+     * truncate so the MODE DATA LENGTH header reflects what the host
+     * actually receives.  Without this, a host that asked for e.g. 63
+     * bytes but receives a response whose header claims "99 bytes follow"
+     * sees a phase mismatch (header promises more than the wire
+     * delivered) and may reset the device — exactly what the HC32F460
+     * wallbox bootloader does in its USB MSC class-init loop.
+     */
+    if (buflen > r->req.cmd.xfer) {
+        buflen = r->req.cmd.xfer;
+    }
+    /*
      * The mode data length field specifies the length in bytes of the
      * following data that is available to be transferred. The mode data
      * length does not include itself.
