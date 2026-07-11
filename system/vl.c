@@ -516,6 +516,22 @@ const char *qemu_get_vm_name(void)
     return qemu_name;
 }
 
+/* Path to the optional flash-overlay file (see -flash-overlay).
+ * Stored verbatim as parsed; board code reads it via
+ * qemu_get_flash_overlay_path() after kernel load. */
+static char *g_flash_overlay_path;
+
+void qemu_set_flash_overlay_path(const char *path)
+{
+    g_free(g_flash_overlay_path);
+    g_flash_overlay_path = path ? g_strdup(path) : NULL;
+}
+
+const char *qemu_get_flash_overlay_path(void)
+{
+    return g_flash_overlay_path;
+}
+
 static void default_driver_disable(const char *driver)
 {
     int i;
@@ -2425,6 +2441,20 @@ static void configure_accelerators(const char *progname)
 {
     bool init_failed = false;
 
+    /* The mcpico machine wants deterministic virtual timing: its world
+     * models (50 kHz DDS wrap IRQ, 10 ms ADC/DMA blocks, 1200 Bd echo
+     * pacing) are all virtual-clock driven and the test suite relies on
+     * reproducible timing.  Auto-inject -icount shift=auto when not
+     * specified on the command line.  (Pattern from the wallbox fork.) */
+    if (current_machine &&
+        QTAILQ_EMPTY(&qemu_find_opts("icount")->head)) {
+        const char *machine_name = MACHINE_GET_CLASS(current_machine)->name;
+        if (machine_name && g_str_equal(machine_name, "mcpico")) {
+            qemu_opts_parse_noisily(qemu_find_opts("icount"),
+                                    "shift=auto", true);
+        }
+    }
+
     qemu_opts_foreach(qemu_find_opts("icount"),
                       do_configure_icount, NULL, &error_fatal);
 
@@ -3333,6 +3363,9 @@ void qemu_init(int argc, char **argv)
                 if (strncmp(optarg, "mon:", 4) == 0) {
                     default_monitor = 0;
                 }
+                break;
+            case QEMU_OPTION_flash_overlay:
+                qemu_set_flash_overlay_path(optarg);
                 break;
             case QEMU_OPTION_action:
                 olist = qemu_find_opts("action");

@@ -4681,6 +4681,14 @@ ERST
 DEF("serial", HAS_ARG, QEMU_OPTION_serial, \
     "-serial dev     redirect the serial port to char device 'dev'\n",
     QEMU_ARCH_ALL)
+DEF("flash-overlay", HAS_ARG, QEMU_OPTION_flash_overlay, \
+    "-flash-overlay file\n"
+    "                persist guest flash writes (program/erase) to <file>.\n"
+    "                On boot, any previously written sectors are\n"
+    "                applied over the kernel image before the vCPU\n"
+    "                starts.  Created if missing.  See `world flash\n"
+    "                reset` / `world flash show` HMP commands.\n",
+    QEMU_ARCH_ALL)
 SRST
 ``-serial dev``
     Redirect the virtual serial port to host character device dev. The

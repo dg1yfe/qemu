@@ -15,6 +15,12 @@ extern bool qemu_uuid_set;
 
 const char *qemu_get_vm_name(void);
 
+/* Flash-overlay file path from `-flash-overlay <file>`.  NULL if the
+ * option wasn't given.  The board model reads this after kernel load
+ * to decide whether to attach a flash-overlay backing. */
+void qemu_set_flash_overlay_path(const char *path);
+const char *qemu_get_flash_overlay_path(void);
+
 /* Exit notifiers will run with BQL held. */
 void qemu_add_exit_notifier(Notifier *notify);
 void qemu_remove_exit_notifier(Notifier *notify);
