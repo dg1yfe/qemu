@@ -968,9 +968,14 @@ static void hmp_world_head_log(Monitor *mon, RP2350State *s, bool clear)
 
 static const char *led_state_str(uint8_t v)
 {
-    return v == 2 ? "blink" : (v == 1 ? "on" : "off");
+    return v == 2 ? "BLNK" : (v == 1 ? "ON" : "-");
 }
 
+/* Render the control head 3 faceplate (see doc/control-head3.jpg):
+ * volume knob and D1/D2 left of the 8-char LCD, LED column beside the
+ * display, D3-D8 soft buttons underneath, 3x4 numeric pad on the right.
+ * The trailing text=[...] line is the stable machine-parsable form used
+ * by the test suite. */
 static void hmp_world_display(Monitor *mon, RP2350State *s)
 {
     McpicoHeadState *h = &s->world.head;
@@ -983,13 +988,22 @@ static void hmp_world_display(Monitor *mon, RP2350State *s)
     }
     text[8] = blink[8] = arrows[8] = 0;
 
-    monitor_printf(mon, "display: [%s]  cursor=%u\n", text, h->cursor);
-    monitor_printf(mon, "  blink: [%s]\n", blink);
-    monitor_printf(mon, " arrows: [%s]\n", arrows);
-    monitor_printf(mon, "   leds: yellow=%s green=%s red=%s\n",
+    monitor_printf(mon,
+        "  MOTOROLA MC micro\n"
+        "          .----------.\n"
+        " ( )  [D1]| %s |o R %-4s  [1] [2] [3]\n"
+        "      [D2]| %s |o Y %-4s  [4] [5] [6]\n"
+        "          '----------'o G %-4s  [7] [8] [9]\n"
+        "  [D3][D4][D5][D6][D7][D8]       [*] [0] [#]\n",
+        text, led_state_str(h->led_red),
+        arrows, led_state_str(h->led_yellow),
+        led_state_str(h->led_green));
+    monitor_printf(mon, "text=[%s] arrows=[%s] blink=[%s] cursor=%u "
+                   "leds=R:%s,Y:%s,G:%s\n",
+                   text, arrows, blink, h->cursor,
+                   led_state_str(h->led_red),
                    led_state_str(h->led_yellow),
-                   led_state_str(h->led_green),
-                   led_state_str(h->led_red));
+                   led_state_str(h->led_green));
 }
 
 static bool world_parse_onoff(Monitor *mon, const char *arg, bool *out)
