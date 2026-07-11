@@ -24,6 +24,8 @@
 #include "qemu/osdep.h"
 #include "hw/arm/rp2350.h"
 
+#include <math.h>
+
 /* single-byte character codes (base, non-blinking form) */
 static char head_single_char(uint8_t code)
 {
@@ -225,65 +227,131 @@ int mcpico_head_key_code(const char *name)
     return -1;
 }
 
+/* in-place iterative radix-2 complex FFT (n = power of two) */
+static void fft_radix2(double *re, double *im, unsigned n)
+{
+    for (unsigned i = 1, j = 0; i < n; i++) {
+        unsigned bit = n >> 1;
+
+        for (; j & bit; bit >>= 1) {
+            j ^= bit;
+        }
+        j |= bit;
+        if (i < j) {
+            double t;
+
+            t = re[i]; re[i] = re[j]; re[j] = t;
+            t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+    }
+
+    for (unsigned len = 2; len <= n; len <<= 1) {
+        double ang = -2.0 * M_PI / len;
+        double wr = cos(ang), wi = sin(ang);
+
+        for (unsigned i = 0; i < n; i += len) {
+            double cr = 1.0, ci = 0.0;
+
+            for (unsigned k = 0; k < len / 2; k++) {
+                unsigned a = i + k, b = i + k + len / 2;
+                double tr = re[b] * cr - im[b] * ci;
+                double ti = re[b] * ci + im[b] * cr;
+                double nc;
+
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+                nc = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = nc;
+            }
+        }
+    }
+}
+
 /*
- * Estimate the dominant tone in a PWM duty-capture ring by counting
- * mean crossings (robust for the clean DDS sine/rectangle outputs).
+ * Estimate the dominant tone in a PWM duty-capture ring: Hann-windowed
+ * FFT over the newest power-of-two window, dominant bin refined by
+ * parabolic interpolation on the log magnitudes (sub-bin accuracy; the
+ * 4096-sample ring at 50 kHz has 12.2 Hz bins, the interpolated peak
+ * of a clean DDS tone lands well under 1 Hz off).  Individual peaks
+ * stay separable, so a dual-tone (DTMF) check can reuse the spectrum.
  * Returns 0.0 if there is no signal worth measuring; *ampl_out gets
- * the half peak-to-peak amplitude in duty counts.
+ * the tone amplitude in duty counts (half peak-to-peak).
  */
 double mcpico_estimate_tone_hz(const uint16_t *ring, unsigned count,
                                unsigned widx, unsigned ring_size,
                                double sample_hz, double *ampl_out)
 {
-    unsigned n = MIN(count, ring_size);
-    double mean = 0.0;
-    unsigned vmin = 0xffff, vmax = 0;
-    unsigned crossings = 0;
-    int first_cross = -1, last_cross = -1;
-    bool prev_above = false;
+    unsigned avail = MIN(count, ring_size);
+    unsigned n = 1;
+    unsigned start, kbest = 0;
+    double *re, *im;
+    double mean = 0.0, mbest = 0.0;
+    double l0, l1, l2, denom, delta, lpeak, freq;
 
     if (ampl_out) {
         *ampl_out = 0.0;
     }
-    if (n < 16) {
-        return 0.0;
+    while (n * 2 <= avail) {
+        n *= 2;
+    }
+    if (n < 256) {
+        return 0.0;                          /* too short to bother */
     }
 
-    /* oldest sample first */
-    unsigned start = (widx + ring_size - n) % ring_size;
+    /* newest n samples, oldest first */
+    start = (widx + ring_size - n) % ring_size;
 
     for (unsigned i = 0; i < n; i++) {
-        uint16_t v = ring[(start + i) % ring_size];
-
-        mean += v;
-        vmin = MIN(vmin, (unsigned)v);
-        vmax = MAX(vmax, (unsigned)v);
+        mean += ring[(start + i) % ring_size];
     }
     mean /= n;
 
-    if (ampl_out) {
-        *ampl_out = (vmax - vmin) / 2.0;
-    }
-    if (vmax - vmin < 8) {
-        return 0.0;                          /* flat line */
-    }
-
+    re = g_new(double, n);
+    im = g_new0(double, n);
     for (unsigned i = 0; i < n; i++) {
-        bool above = ring[(start + i) % ring_size] > mean;
+        double w = 0.5 * (1.0 - cos(2.0 * M_PI * i / (n - 1)));
 
-        if (i > 0 && above != prev_above) {
-            crossings++;
-            last_cross = i;
-            if (first_cross < 0) {
-                first_cross = i;
-            }
-        }
-        prev_above = above;
+        re[i] = (ring[(start + i) % ring_size] - mean) * w;
     }
 
-    if (crossings < 2 || last_cross <= first_cross) {
+    fft_radix2(re, im, n);
+
+    /* dominant bin; skip the DC remnant in bins 0/1 */
+    for (unsigned k = 2; k + 1 < n / 2; k++) {
+        double m = hypot(re[k], im[k]);
+
+        if (m > mbest) {
+            mbest = m;
+            kbest = k;
+        }
+    }
+
+    /* Hann-windowed sine of amplitude A peaks at |X| = A * n / 4;
+     * anything below ~2 duty counts is numeric noise, not a tone */
+    if (mbest * 4.0 / n < 2.0) {
+        g_free(re);
+        g_free(im);
         return 0.0;
     }
-    /* (crossings - 1) half periods between first and last crossing */
-    return (crossings - 1) * sample_hz / (2.0 * (last_cross - first_cross));
+
+    /* parabolic interpolation on log magnitudes around the peak */
+    l0 = log(MAX(hypot(re[kbest - 1], im[kbest - 1]), 1e-12));
+    l1 = log(mbest);
+    l2 = log(MAX(hypot(re[kbest + 1], im[kbest + 1]), 1e-12));
+    denom = l0 - 2.0 * l1 + l2;
+    delta = denom ? 0.5 * (l0 - l2) / denom : 0.0;
+    delta = MAX(-1.0, MIN(1.0, delta));
+    lpeak = l1 - 0.25 * (l0 - l2) * delta;
+
+    freq = (kbest + delta) * sample_hz / n;
+    if (ampl_out) {
+        *ampl_out = 4.0 * exp(lpeak) / n;
+    }
+
+    g_free(re);
+    g_free(im);
+    return freq;
 }
