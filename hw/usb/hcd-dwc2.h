@@ -150,8 +150,42 @@ struct DWC2State {
         };
     };
 
-    /* TODO - implement FIFO registers for slave mode */
-#define DWC2_HFIFO_SIZE     (0x1000 * DWC2_NB_CHAN)
+#define DWC2_HFIFO_SIZE         (0x1000 * DWC2_NB_CHAN)
+#define DWC2_RXQ_SIZE           16
+#define DWC2_SLAVE_RXBUF_SIZE   8192    /* per-channel accumulating RX area */
+
+    /* Slave-mode (non-DMA) FIFO state.  When GAHBCFG.DMAEn is 0 the
+     * firmware moves transfer payloads through the per-channel TX FIFO
+     * and the shared RX FIFO instead of DMAing to/from HCDMAx.  We
+     * implement just enough of those FIFOs for the wallbox bootloader's
+     * synchronous control + bulk flow:
+     *   TX: per-channel byte accumulator that defers the USB packet
+     *       send until ChEna is set AND the FIFO has received the full
+     *       HCTSIZ.XferSize.
+     *   RX: a small queue of (chan, buf_offset, byte_count) descriptors
+     *       plus per-channel append-only buffers.  Each IN packet
+     *       pushes a fresh queue slot at the channel's write cursor;
+     *       the firmware drains via FIFO MMIO reads which pop from the
+     *       head slot's offset+pos.  When a channel's queue empties we
+     *       reset its write cursor.
+     */
+    bool     slave_tx_armed[DWC2_NB_CHAN];
+    uint32_t slave_tx_pos[DWC2_NB_CHAN];
+    uint32_t slave_tx_expected[DWC2_NB_CHAN];
+
+    uint8_t  slave_rx_buf[DWC2_NB_CHAN][DWC2_SLAVE_RXBUF_SIZE];
+    uint32_t slave_rx_write_pos[DWC2_NB_CHAN];
+
+    struct {
+        uint8_t  chan;
+        uint16_t buf_off;    /* offset within slave_rx_buf[chan] */
+        uint16_t bcnt;
+        uint8_t  pktsts;     /* GRXSTS_PKTSTS_* */
+        uint8_t  dpid;
+    } slave_rxq[DWC2_RXQ_SIZE];
+    uint16_t slave_rxq_head;
+    uint16_t slave_rxq_tail;
+    uint16_t slave_rx_pos;   /* drain cursor into head slot */
 
     /*
      *  Internal state

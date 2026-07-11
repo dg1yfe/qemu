@@ -200,6 +200,167 @@ static USBDevice *dwc2_find_device(DWC2State *s, uint8_t addr)
     return NULL;
 }
 
+/* ── Slave-mode FIFO support ────────────────────────────────────────
+ *
+ * When GAHBCFG.DMAEn == 0 the firmware moves transfer payloads through
+ * the per-channel TX FIFO (writes to 0x1000 + ch*0x1000) and the shared
+ * RX FIFO (reads from 0x1000) instead of letting the controller DMA
+ * into HCDMAx-pointed memory.  These helpers and the dwc2_handle_packet
+ * branches gated on dwc2_in_slave_mode() implement the host side of
+ * that protocol.
+ */
+
+static inline bool dwc2_in_slave_mode(DWC2State *s)
+{
+    return !(s->gahbcfg & GAHBCFG_DMA_EN);
+}
+
+static inline bool dwc2_slave_rxq_empty(DWC2State *s)
+{
+    return s->slave_rxq_head == s->slave_rxq_tail;
+}
+
+static inline bool dwc2_slave_rxq_full(DWC2State *s)
+{
+    return ((s->slave_rxq_tail + 1) % DWC2_RXQ_SIZE) == s->slave_rxq_head;
+}
+
+/* Build a GRXSTSP-format word describing the head packet in the RX
+ * queue (the one currently being drained).  Reads of GRXSTSP and
+ * GRXSTSR return this value. */
+static uint32_t dwc2_slave_grxsts_value(DWC2State *s)
+{
+    if (dwc2_slave_rxq_empty(s)) {
+        return 0;
+    }
+    uint16_t h = s->slave_rxq_head;
+    return ((uint32_t)s->slave_rxq[h].chan   <<  GRXSTS_HCHNUM_SHIFT) |
+           ((uint32_t)s->slave_rxq[h].bcnt   <<  GRXSTS_BYTECNT_SHIFT) |
+           ((uint32_t)s->slave_rxq[h].dpid   <<  GRXSTS_DPID_SHIFT)   |
+           ((uint32_t)s->slave_rxq[h].pktsts <<  GRXSTS_PKTSTS_SHIFT);
+}
+
+/* Push a received packet onto the RX queue.  Caller has the payload in
+ * src[0..bcnt-1] (typically s->usb_buf[chan] right after
+ * usb_handle_packet returns).  We copy it into the channel's
+ * append-only slave_rx_buf so subsequent IN packets on the same
+ * channel don't clobber undrained data.  Sets up GRXSTSP for the head
+ * and raises RXFLVL when the queue transitions from empty to
+ * non-empty. */
+static void dwc2_slave_rxq_push(DWC2State *s, uint8_t chan,
+                                 const uint8_t *src, uint16_t bcnt,
+                                 uint8_t pktsts, uint8_t dpid)
+{
+    if (dwc2_slave_rxq_full(s)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: slave RX queue overflow (chan=%u, bcnt=%u)\n",
+                      __func__, chan, bcnt);
+        return;
+    }
+    if (s->slave_rx_write_pos[chan] + bcnt > DWC2_SLAVE_RXBUF_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: slave RX buffer overflow on chan %u (have %u, +%u)\n",
+                      __func__, chan, s->slave_rx_write_pos[chan], bcnt);
+        return;
+    }
+    uint16_t off = s->slave_rx_write_pos[chan];
+    memcpy(&s->slave_rx_buf[chan][off], src, bcnt);
+    s->slave_rx_write_pos[chan] += bcnt;
+
+    bool was_empty = dwc2_slave_rxq_empty(s);
+    uint16_t t = s->slave_rxq_tail;
+    s->slave_rxq[t].chan    = chan;
+    s->slave_rxq[t].buf_off = off;
+    s->slave_rxq[t].bcnt    = bcnt;
+    s->slave_rxq[t].pktsts  = pktsts;
+    s->slave_rxq[t].dpid    = dpid;
+    s->slave_rxq_tail = (t + 1) % DWC2_RXQ_SIZE;
+
+    if (was_empty) {
+        s->slave_rx_pos = 0;
+        s->grxstsr = dwc2_slave_grxsts_value(s);
+        s->grxstsp = s->grxstsr;
+        dwc2_raise_global_irq(s, GINTSTS_RXFLVL);
+    }
+}
+
+/* Returns true if any queue entry is for this channel. */
+static bool dwc2_slave_chan_in_rxq(DWC2State *s, uint8_t chan)
+{
+    for (uint16_t i = s->slave_rxq_head; i != s->slave_rxq_tail;
+         i = (i + 1) % DWC2_RXQ_SIZE) {
+        if (s->slave_rxq[i].chan == chan) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Advance to the next packet in the queue once the current one has
+ * been fully drained from the FIFO MMIO reads.  Resets the channel's
+ * append cursor when its last queue entry pops, so the next IN packet
+ * on that channel writes from the buffer head.  Lowers RXFLVL when
+ * the queue empties. */
+static void dwc2_slave_rxq_pop_drained(DWC2State *s)
+{
+    uint8_t chan = s->slave_rxq[s->slave_rxq_head].chan;
+    s->slave_rxq_head = (s->slave_rxq_head + 1) % DWC2_RXQ_SIZE;
+    s->slave_rx_pos = 0;
+
+    if (!dwc2_slave_chan_in_rxq(s, chan)) {
+        s->slave_rx_write_pos[chan] = 0;
+    }
+
+    if (dwc2_slave_rxq_empty(s)) {
+        s->grxstsr = 0;
+        s->grxstsp = 0;
+        dwc2_lower_global_irq(s, GINTSTS_RXFLVL);
+    } else {
+        s->grxstsr = dwc2_slave_grxsts_value(s);
+        s->grxstsp = s->grxstsr;
+    }
+}
+
+/* Forward declaration — dwc2_handle_packet uses the slave helpers and
+ * vice versa via the deferred-trigger path. */
+static void dwc2_handle_packet(DWC2State *s, uint32_t devadr, USBDevice *dev,
+                               USBEndpoint *ep, uint32_t index, bool send);
+
+/* Once a slave-mode TX channel has accumulated its full HCTSIZ.XferSize
+ * payload from FIFO writes, kick the actual USB transfer.  Resolves
+ * the per-channel state from HCCHAR (devadr/epnum/epdir/eptype) and
+ * dispatches via dwc2_handle_packet which now skips the DMA read. */
+static void dwc2_slave_tx_complete(DWC2State *s, uint32_t chan)
+{
+    uint32_t index = chan << 3;
+    uint32_t hcchar = s->hreg1[index];
+    uint32_t hctsiz = s->hreg1[index + 4];
+    uint32_t devadr = get_field(hcchar, HCCHAR_DEVADDR);
+    uint32_t epnum  = get_field(hcchar, HCCHAR_EPNUM);
+    uint32_t epdir  = get_bit(hcchar, HCCHAR_EPDIR);
+    uint32_t eptype = get_field(hcchar, HCCHAR_EPTYPE);
+    uint32_t pid    = get_field(hctsiz, TSIZ_SC_MC_PID);
+    USBDevice *dev;
+    USBEndpoint *ep;
+
+    s->slave_tx_armed[chan] = false;
+    s->slave_tx_pos[chan] = 0;
+    s->slave_tx_expected[chan] = 0;
+
+    dev = dwc2_find_device(s, devadr);
+    if (!dev) {
+        return;
+    }
+
+    if (eptype == USB_ENDPOINT_XFER_CONTROL && pid == TSIZ_SC_MC_PID_SETUP) {
+        pid = USB_TOKEN_SETUP;
+    } else {
+        pid = epdir ? USB_TOKEN_IN : USB_TOKEN_OUT;
+    }
+    ep = usb_ep_get(dev, pid, epnum);
+    dwc2_handle_packet(s, devadr, dev, ep, index, true);
+}
+
 static const char *pstatus[] = {
     "USB_RET_SUCCESS", "USB_RET_NODEV", "USB_RET_NAK", "USB_RET_STALL",
     "USB_RET_BABBLE", "USB_RET_IOERROR", "USB_RET_ASYNC",
@@ -271,11 +432,17 @@ static void dwc2_handle_packet(DWC2State *s, uint32_t devadr, USBDevice *dev,
         }
 
         if (pid != USB_TOKEN_IN) {
-            trace_usb_dwc2_memory_read(hcdma, tlen);
-            if (dma_memory_read(&s->dma_as, hcdma, s->usb_buf[chan], tlen,
-                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-                qemu_log_mask(LOG_GUEST_ERROR, "%s: dma_memory_read failed\n",
-                              __func__);
+            if (dwc2_in_slave_mode(s)) {
+                /* TX payload was deposited into s->usb_buf[chan] by the
+                 * deferred dwc2_slave_tx_complete path; nothing to DMA. */
+            } else {
+                trace_usb_dwc2_memory_read(hcdma, tlen);
+                if (dma_memory_read(&s->dma_as, hcdma, s->usb_buf[chan], tlen,
+                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "%s: dma_memory_read failed\n",
+                                  __func__);
+                }
             }
         }
 
@@ -327,11 +494,30 @@ babble:
         }
 
         if (pid == USB_TOKEN_IN) {
-            trace_usb_dwc2_memory_write(hcdma, actual);
-            if (dma_memory_write(&s->dma_as, hcdma, s->usb_buf[chan], actual,
-                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-                qemu_log_mask(LOG_GUEST_ERROR, "%s: dma_memory_write failed\n",
-                              __func__);
+            if (dwc2_in_slave_mode(s)) {
+                /* Park the IN payload in the shared RX FIFO queue.
+                 * Firmware drains it via FIFO MMIO reads triggered by
+                 * RXFLVL.  The XferComp interrupt for this channel
+                 * still fires below (via HCINTMSK_XFERCOMPL) — the ISR
+                 * processes RxFLvl first (it reads GRXSTSP + drains the
+                 * FIFO into a firmware buffer), then HChInt sees
+                 * XferComp set and finalizes the channel state. */
+                if (actual > 0) {
+                    /* DPID for received data: HCTSIZ.PID after the
+                     * transfer reflects the toggle the device sent. */
+                    uint8_t dpid = get_field(hctsiz, TSIZ_SC_MC_PID);
+                    dwc2_slave_rxq_push(s, chan, s->usb_buf[chan],
+                                        (uint16_t)actual,
+                                        GRXSTS_PKTSTS_HCHIN, dpid);
+                }
+            } else {
+                trace_usb_dwc2_memory_write(hcdma, actual);
+                if (dma_memory_write(&s->dma_as, hcdma, s->usb_buf[chan], actual,
+                                     MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "%s: dma_memory_write failed\n",
+                                  __func__);
+                }
             }
         }
 
@@ -409,13 +595,16 @@ static const char *speeds[] = {
     "low", "full", "high"
 };
 
-static void dwc2_attach(USBPort *port)
+/* Drive the host port "device attached" signaling: set the speed bits,
+ * pick a frame interval, set CONNDET|CONNSTS in HPRT0, start the bus
+ * and raise the global port-interrupt.  Factored out of dwc2_attach so
+ * the same actions can be replayed when port power transitions from
+ * off to on with a device that was attached earlier (see hreg_write
+ * HPRT0 case below). */
+static void dwc2_signal_attach(DWC2State *s)
 {
-    DWC2State *s = port->opaque;
+    USBPort *port = &s->uport;
     int hispd = 0;
-
-    trace_usb_dwc2_attach(port);
-    assert(port->index == 0);
 
     if (!port->dev || !port->dev->attached) {
         return;
@@ -423,17 +612,31 @@ static void dwc2_attach(USBPort *port)
 
     assert(port->dev->speed <= USB_SPEED_HIGH);
     trace_usb_dwc2_attach_speed(speeds[port->dev->speed]);
-    s->hprt0 &= ~HPRT0_SPD_MASK;
+    s->hprt0 &= ~(HPRT0_SPD_MASK | HPRT0_LNSTS_MASK);
 
+    /* Set HPRT0.LNSTS to the bus-idle physical-line pattern for the
+     * connected device's speed.  Without this the HC32 USB host
+     * stack's `host_driver_getdmdpstate` poll loop in
+     * usb_host_mainprocess (state HOST_DEV_CONNECTED) never sees a
+     * non-zero value and blocks forever waiting for "DP/DM stable".
+     *
+     * Full-speed idle: DP = H, DM = L → LNSTS = 0b01
+     * Low-speed idle:  DP = L, DM = H → LNSTS = 0b10
+     * (High-speed runs the SE0 → chirp sequence; report 0b01 here so
+     * the host sees something stable; HS-specific stacks negotiate
+     * via PHY state machine and shouldn't read LNSTS directly.) */
     switch (port->dev->speed) {
     case USB_SPEED_LOW:
         s->hprt0 |= HPRT0_SPD_LOW_SPEED << HPRT0_SPD_SHIFT;
+        s->hprt0 |= 0x2u << HPRT0_LNSTS_SHIFT;        /* DP=L, DM=H */
         break;
     case USB_SPEED_FULL:
         s->hprt0 |= HPRT0_SPD_FULL_SPEED << HPRT0_SPD_SHIFT;
+        s->hprt0 |= 0x1u << HPRT0_LNSTS_SHIFT;        /* DP=H, DM=L */
         break;
     case USB_SPEED_HIGH:
         s->hprt0 |= HPRT0_SPD_HIGH_SPEED << HPRT0_SPD_SHIFT;
+        s->hprt0 |= 0x1u << HPRT0_LNSTS_SHIFT;
         hispd = 1;
         break;
     }
@@ -459,6 +662,33 @@ static void dwc2_attach(USBPort *port)
 
     dwc2_bus_start(s);
     dwc2_raise_global_irq(s, GINTSTS_PRTINT);
+}
+
+static void dwc2_attach(USBPort *port)
+{
+    DWC2State *s = port->opaque;
+
+    trace_usb_dwc2_attach(port);
+    assert(port->index == 0);
+
+    if (!port->dev || !port->dev->attached) {
+        return;
+    }
+
+    /* Real silicon gates connect-detection on the port being powered:
+     * with PrtPwr off the PHY is dark and the port can't see a device.
+     * If the device is attached at QEMU machine-init time but the
+     * firmware hasn't enabled PrtPwr yet, raising CONNDET here would
+     * be lost — the firmware's first PrtPwr-enable HPRT write would
+     * read CONNDET=1 and write it back, which is W1C and clears it
+     * before the firmware's port-interrupt handler ever sees it.
+     * Defer signaling until PrtPwr goes high; the HPRT0 write handler
+     * replays the attach in that case. */
+    if (!(s->hprt0 & HPRT0_PWR)) {
+        return;
+    }
+
+    dwc2_signal_attach(s);
 }
 
 static void dwc2_detach(USBPort *port)
@@ -653,6 +883,18 @@ static void dwc2_enable_chan(DWC2State *s,  uint32_t index)
         p->small = false;
     } else {
         p->small = true;
+    }
+
+    if (dwc2_in_slave_mode(s) && pid != USB_TOKEN_IN && len > 0) {
+        /* Slave-mode TX: arm the channel and wait for the firmware to
+         * push the payload through the FIFO MMIO writes.  The actual
+         * USB packet send happens from dwc2_slave_tx_complete once we
+         * have all `len` bytes in usb_buf[chan]. */
+        uint32_t chan = index >> 3;
+        s->slave_tx_armed[chan]    = true;
+        s->slave_tx_pos[chan]      = 0;
+        s->slave_tx_expected[chan] = len;
+        return;
     }
 
     dwc2_handle_packet(s, devadr, dev, ep, index, true);
@@ -940,11 +1182,22 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
     }
 
     if (prst) {
-        trace_usb_dwc2_hreg0_write(addr, hreg0nm[index], orig, old,
-                                   val & ~HPRT0_CONNDET);
+        trace_usb_dwc2_hreg0_write(addr, hreg0nm[index], orig, old, val);
         trace_usb_dwc2_hreg0_action("call usb_port_reset");
         usb_port_reset(&s->uport);
-        val &= ~HPRT0_CONNDET;
+        /* usb_port_reset detaches and re-attaches, which calls
+         * dwc2_attach → dwc2_signal_attach → s->hprt0 |=
+         * HPRT0_CONNDET | HPRT0_CONNSTS.  Merge those bits into
+         * val so the trailing `*mmio = val` doesn't undo them.
+         * Original code cleared CONNDET unconditionally here, which
+         * masked the connect event for device-attached-at-boot when
+         * the firmware drives port reset before processing the
+         * initial connect interrupt (HC32F460 USB-stick firmware
+         * update path). */
+        val |= s->hprt0 & (HPRT0_CONNDET | HPRT0_CONNSTS | HPRT0_SPD_MASK);
+        if (val & HPRT0_CONNDET) {
+            iflg = 1;   /* re-asserted CONNDET means PRTINT pending */
+        }
     } else {
         trace_usb_dwc2_hreg0_write(addr, hreg0nm[index], orig, old, val);
     }
@@ -957,6 +1210,16 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
     } else if (iflg < 0) {
         trace_usb_dwc2_hreg0_action("disable PRTINT");
         dwc2_lower_global_irq(s, GINTSTS_PRTINT);
+    }
+
+    /* Deferred-attach replay: if PrtPwr just went from 0→1 and a USB
+     * device is attached on the port (because dwc2_attach got an early
+     * call from machine init before the firmware enabled PrtPwr), drive
+     * the attach signaling now so the firmware sees a connect event. */
+    if (addr == HPRT0 && !(old & HPRT0_PWR) && (val & HPRT0_PWR) &&
+        s->uport.dev && s->uport.dev->attached &&
+        !(*mmio & HPRT0_CONNSTS)) {
+        dwc2_signal_attach(s);
     }
 }
 
@@ -1179,20 +1442,78 @@ static const MemoryRegionOps dwc2_mmio_hsotg_ops = {
 
 static uint64_t dwc2_hreg2_read(void *ptr, hwaddr addr, unsigned size)
 {
-    /* TODO - implement FIFOs to support slave mode */
-    trace_usb_dwc2_hreg2_read(addr, addr >> 12, 0);
-    qemu_log_mask(LOG_UNIMP, "%s: FIFO read not implemented\n", __func__);
-    return 0;
+    DWC2State *s = ptr;
+    uint32_t val = 0;
+
+    /* Reads from any FIFO MMIO word (0x1000..0x1FFFF, 4 KiB per chan)
+     * pop the next 4 bytes from the head packet of the slave RX queue.
+     * Real silicon mirrors a single shared RX FIFO across all channel
+     * windows, and the firmware confirms this by always reading from
+     * channel 0's FIFO base regardless of which channel the packet was
+     * actually for.  We track the drain cursor in slave_rx_pos. */
+    if (!dwc2_slave_rxq_empty(s)) {
+        uint16_t h        = s->slave_rxq_head;
+        uint8_t  chan     = s->slave_rxq[h].chan;
+        uint16_t bcnt     = s->slave_rxq[h].bcnt;
+        uint16_t buf_off  = s->slave_rxq[h].buf_off;
+
+        /* Read up to 4 bytes from the head slot's payload; pad with
+         * zeros if the packet ends mid-word. */
+        for (unsigned i = 0; i < 4; i++) {
+            uint32_t pos = s->slave_rx_pos + i;
+            if (pos < bcnt) {
+                val |= ((uint32_t)s->slave_rx_buf[chan][buf_off + pos])
+                       << (i * 8);
+            }
+        }
+        s->slave_rx_pos += 4;
+
+        /* Once the head packet is drained, advance the queue (or empty
+         * it and lower RxFLvl).  The HCINTMSK_XFERCOMPL interrupt for
+         * the channel was already raised by dwc2_handle_packet when
+         * the transfer's last packet was processed, so we don't touch
+         * the channel state here. */
+        if (s->slave_rx_pos >= bcnt) {
+            dwc2_slave_rxq_pop_drained(s);
+        }
+    }
+
+    trace_usb_dwc2_hreg2_read(addr, addr >> 12, val);
+    return val;
 }
 
 static void dwc2_hreg2_write(void *ptr, hwaddr addr, uint64_t val,
                              unsigned size)
 {
+    DWC2State *s = ptr;
     uint64_t orig = val;
+    uint32_t chan = (addr >> 12) & (DWC2_NB_CHAN - 1);
 
-    /* TODO - implement FIFOs to support slave mode */
-    trace_usb_dwc2_hreg2_write(addr, addr >> 12, orig, 0, val);
-    qemu_log_mask(LOG_UNIMP, "%s: FIFO write not implemented\n", __func__);
+    /* The window addr (addr / 0x1000) selects the channel whose TX FIFO
+     * to push into.  Real silicon: writes within a channel's window all
+     * push to the same TX FIFO regardless of intra-window offset.
+     *
+     * We only collect bytes for channels that the firmware has armed
+     * via dwc2_enable_chan; once we've gathered the full HCTSIZ.XferSize
+     * we hand off to dwc2_slave_tx_complete which actually sends the
+     * packet on the USB bus. */
+    if (s->slave_tx_armed[chan]) {
+        uint32_t pos = s->slave_tx_pos[chan];
+        for (unsigned i = 0; i < 4 && pos + i < DWC2_MAX_XFER_SIZE; i++) {
+            s->usb_buf[chan][pos + i] = (uint8_t)(val >> (i * 8));
+        }
+        s->slave_tx_pos[chan] = pos + 4;
+
+        if (s->slave_tx_pos[chan] >= s->slave_tx_expected[chan]) {
+            dwc2_slave_tx_complete(s, chan);
+        }
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: FIFO write to unarmed chan %u (val=0x%08"PRIx64")\n",
+                      __func__, chan, orig);
+    }
+
+    trace_usb_dwc2_hreg2_write(addr, chan, orig, 0, val);
 }
 
 static const MemoryRegionOps dwc2_mmio_hreg2_ops = {
@@ -1307,7 +1628,14 @@ static void dwc2_reset_enter(Object *obj, ResetType type)
 
     for (i = 0; i < DWC2_NB_CHAN; i++) {
         s->packet[i].needs_service = false;
+        s->slave_tx_armed[i] = false;
+        s->slave_tx_pos[i] = 0;
+        s->slave_tx_expected[i] = 0;
+        s->slave_rx_write_pos[i] = 0;
     }
+    s->slave_rxq_head = 0;
+    s->slave_rxq_tail = 0;
+    s->slave_rx_pos = 0;
 }
 
 static void dwc2_reset_hold(Object *obj, ResetType type)
