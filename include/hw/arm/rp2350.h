@@ -65,9 +65,11 @@ typedef struct McpicoHeadState {
     uint8_t  echo_q[64];
     unsigned echo_len;
     QEMUTimer *echo_timer;
-    /* raw log of firmware TX bytes, for `world head log` */
-    uint8_t  tx_log[512];
+    /* raw logs of both directions, for `world head log` */
+    uint8_t  tx_log[512];        /* firmware -> head */
     unsigned tx_log_len;
+    uint8_t  rx_log[512];        /* head -> firmware (as consumed)      */
+    unsigned rx_log_len;
     /* rendered display state */
     char     disp[8];            /* decoded ASCII, ' ' when blank      */
     uint8_t  disp_blink[8];      /* per-position blink flag            */
@@ -78,10 +80,16 @@ typedef struct McpicoHeadState {
     uint8_t  cursor;
     int      pending_prefix;     /* 0x4D/4E/4F/5D/5E/5F, -1 = none     */
     /* key injection: scan codes queued host-side, sent one at a time,
-     * each waiting for the firmware's ack echo */
+     * each waiting for the firmware's ack echo, then the real head's
+     * inter-key time (~158 ms) before the next one - the firmware's
+     * key queue is one deep and acks even when full */
     uint8_t  key_q[16];
     unsigned key_q_len;
     uint8_t  key_await;          /* scan code awaiting firmware ack    */
+    QEMUTimer *key_timer;        /* inter-key pacing                   */
+    int64_t  last_fw_tx_ns;      /* for line-quiet detection: the fw's
+                                    1-deep key queue drops keys while
+                                    the UI task is busy redrawing       */
 } McpicoHeadState;
 
 /* mcpico_world.c: head display decoder + key helpers */
@@ -92,6 +100,20 @@ int mcpico_head_key_code(const char *name);       /* -1 if unknown */
 /* the "world" around the chip */
 typedef struct McpicoWorldState {
     McpicoHeadState head;
+    /* SBUS devices (shared CLK/DATA serial bus). As in the hardware,
+     * every device has its own internal shift register and all of them
+     * shift on every clock rising edge - unrelated bus traffic runs
+     * straight through; only the device's latch strobe makes its
+     * register content take effect. */
+    uint8_t  sr_shift;           /* 8-bit output shift register (74HC4094-
+                                    style): internal stage               */
+    uint8_t  sr_outputs;         /* its latched outputs: SR_* bits       */
+    uint32_t pll_shift;          /* PLL synthesizer internal register
+                                    (MC145158-style, 18 bits kept)       */
+    uint16_t pll_n;              /* latched N divider                    */
+    uint8_t  pll_a;              /* latched A divider                    */
+    uint16_t pll_r;              /* latched R divider                    */
+    QEMUTimer *pll_lock_timer;   /* re-lock delay after divider changes  */
     /* discrete inputs (composed into SIO GPIO_IN) */
     bool ptt;          /* GP11, 1 = keyed                    */
     bool swb_off;      /* GP12, 1 = power switch off         */

@@ -261,6 +261,24 @@ static void head_try_send_key(RP2350State *s)
     head_queue_tx_to_fw(s, h->key_await);
 }
 
+/* Between keys, wait for the display traffic to settle (like a human
+ * watching the display): the firmware's key queue is one deep and keys
+ * arriving while the UI task is still redrawing are acked but DROPPED. */
+#define HEAD_LINE_QUIET_NS  (100 * 1000 * 1000)
+
+static void head_key_timer_cb(void *opaque)
+{
+    RP2350State *s = opaque;
+    McpicoHeadState *h = &s->world.head;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (now - h->last_fw_tx_ns < HEAD_LINE_QUIET_NS) {
+        timer_mod(h->key_timer, now + 50 * 1000 * 1000);
+        return;
+    }
+    head_try_send_key(s);
+}
+
 /* firmware transmitted a byte to the head.
  *
  * Protocol semantics per the validated MC70 head shim
@@ -275,13 +293,19 @@ static void head_rx_from_fw(RP2350State *s, uint8_t byte)
 {
     McpicoHeadState *h = &s->world.head;
 
+    h->last_fw_tx_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     if (h->tx_log_len < sizeof(h->tx_log)) {
         h->tx_log[h->tx_log_len++] = byte;
     }
 
     if (h->key_await && byte == h->key_await) {
         h->key_await = 0;
-        head_try_send_key(s);
+        /* real-head inter-key time before the next queued key */
+        if (h->key_q_len) {
+            timer_mod(h->key_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      158 * 1000 * 1000);
+        }
         return;
     }
 
@@ -311,6 +335,14 @@ static uint32_t uart1_read(RP2350State *s, RP2350ApbBlock *b, uint32_t off)
     case 0x00:  /* DR */
     {
         uint32_t v = s->uart_rx_byte;
+
+        if (s->uart_rx_valid) {
+            McpicoHeadState *h = &s->world.head;
+
+            if (h->rx_log_len < sizeof(h->rx_log)) {
+                h->rx_log[h->rx_log_len++] = v;
+            }
+        }
         s->uart_rx_valid = false;
         return v;
     }
@@ -609,10 +641,64 @@ static uint32_t sio_gpio_in(RP2350State *s)
     return in;
 }
 
+/* PLL re-lock delay after a divider change (real synthesizer settle) */
+#define PLL_SETTLE_NS (2 * 1000 * 1000)
+
+static void pll_lock_timer_cb(void *opaque)
+{
+    RP2350State *s = opaque;
+
+    s->world.pll_lock = true;
+}
+
+/* resolved level of the open-drain SBUS data line (external pull-up;
+ * the EEPROM model can pull it low once it exists - milestone E3) */
+static bool sbus_data_level(uint32_t out, uint32_t oe)
+{
+    if (oe & (1u << PIN_SBUS_DATA)) {
+        return (out >> PIN_SBUS_DATA) & 1u;
+    }
+    return true;
+}
+
 static void sio_gpio_changed(RP2350State *s, uint32_t old_out,
                              uint32_t old_oe)
 {
-    /* SBUS decoders hook in here (milestone E2) */
+    McpicoWorldState *w = &s->world;
+    bool clk_old = (old_out >> PIN_SBUS_CLK) & 1u;
+    bool clk_new = (s->gpio_out >> PIN_SBUS_CLK) & 1u;
+
+    /* every device's internal shift register samples the data line on
+     * every clock rising edge; older bits fall out the far end */
+    if (!clk_old && clk_new) {
+        bool data = sbus_data_level(s->gpio_out, s->gpio_oe);
+
+        w->sr_shift = (uint8_t)((w->sr_shift << 1) | data);
+        w->pll_shift = ((w->pll_shift << 1) | data) & 0x3ffffu;
+    }
+
+    /* 8-bit output shift register: strobe transfers stage -> outputs */
+    if (!((old_out >> PIN_SR_LATCH) & 1u) &&
+        ((s->gpio_out >> PIN_SR_LATCH) & 1u)) {
+        w->sr_outputs = w->sr_shift;
+    }
+
+    /* PLL synthesizer: the latch routes its internal register to the
+     * R or N/A divider latch, steered by the control bit (= last bit
+     * clocked): 1 -> R (14 bits), 0 -> N (10) + A (7). A divider
+     * change drops lock until the settle timer expires. */
+    if (!((old_out >> PIN_PLL_LATCH) & 1u) &&
+        ((s->gpio_out >> PIN_PLL_LATCH) & 1u)) {
+        if (w->pll_shift & 1u) {
+            w->pll_r = (w->pll_shift >> 1) & 0x3fffu;
+        } else {
+            w->pll_n = (w->pll_shift >> 8) & 0x3ffu;
+            w->pll_a = (w->pll_shift >> 1) & 0x7fu;
+            w->pll_lock = false;
+            timer_mod(w->pll_lock_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PLL_SETTLE_NS);
+        }
+    }
 }
 
 static uint64_t sio_read(void *opaque, hwaddr addr, unsigned size)
@@ -897,6 +983,10 @@ static void rp2350_soc_realize(DeviceState *dev, Error **errp)
     s->world.head.echo_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, head_echo_timer_cb, s);
     mcpico_head_reset_display(&s->world.head);
+    s->world.pll_lock_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, pll_lock_timer_cb, s);
+    s->world.head.key_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, head_key_timer_cb, s);
 
     s->timer_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
@@ -960,9 +1050,14 @@ static void hmp_world_head_log(Monitor *mon, RP2350State *s, bool clear)
     for (unsigned i = 0; i < h->tx_log_len; i++) {
         monitor_printf(mon, "%s%02x", (i % 16) ? " " : "\n  ", h->tx_log[i]);
     }
+    monitor_printf(mon, "\nhead rx log (%u bytes):", h->rx_log_len);
+    for (unsigned i = 0; i < h->rx_log_len; i++) {
+        monitor_printf(mon, "%s%02x", (i % 16) ? " " : "\n  ", h->rx_log[i]);
+    }
     monitor_printf(mon, "\n");
     if (clear) {
         h->tx_log_len = 0;
+        h->rx_log_len = 0;
     }
 }
 
@@ -994,7 +1089,7 @@ static void hmp_world_display(Monitor *mon, RP2350State *s)
         " ( )  [D1]| %s |o R %-4s  [1] [2] [3]\n"
         "      [D2]| %s |o Y %-4s  [4] [5] [6]\n"
         "          '----------'o G %-4s  [7] [8] [9]\n"
-        "  [D3][D4][D5][D6][D7][D8]       [*] [0] [#]\n",
+        "  [D3][D4][D5][D6][D7][D8]      [*] [0] [#]\n",
         text, led_state_str(h->led_red),
         arrows, led_state_str(h->led_yellow),
         led_state_str(h->led_green));
@@ -1050,20 +1145,35 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         return;
     }
     if (g_str_has_prefix(cmd, "key ")) {
-        const char *name = cmd + 4;
-        int code = mcpico_head_key_code(name);
+        /* one or more keys, e.g. "world key 1 4 5 6 2 5 #" */
+        gchar **names = g_strsplit(cmd + 4, " ", -1);
 
-        if (code < 0) {
-            monitor_printf(mon, "world: unknown key '%s' "
-                           "(0-9,*,#,d1-d8,enter,exit,0xNN)\n", name);
-            return;
+        for (unsigned i = 0; names[i]; i++) {
+            int code;
+
+            if (names[i][0] == '\0') {
+                continue;
+            }
+            code = mcpico_head_key_code(names[i]);
+            if (code < 0) {
+                monitor_printf(mon, "world: unknown key '%s' "
+                               "(0-9,*,#,d1-d8,enter,exit,0xNN)\n", names[i]);
+                break;
+            }
+            if (w->head.key_q_len >= ARRAY_SIZE(w->head.key_q)) {
+                monitor_printf(mon, "world: key queue full, '%s' and "
+                               "following dropped\n", names[i]);
+                break;
+            }
+            w->head.key_q[w->head.key_q_len++] = code;
         }
-        if (w->head.key_q_len >= ARRAY_SIZE(w->head.key_q)) {
-            monitor_printf(mon, "world: key queue full\n");
-            return;
+        g_strfreev(names);
+        /* go through the pacing timer so the first key also waits for
+         * a quiet line */
+        if (!timer_pending(w->head.key_timer)) {
+            timer_mod(w->head.key_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         }
-        w->head.key_q[w->head.key_q_len++] = code;
-        head_try_send_key(s);
         return;
     }
     if (g_str_has_prefix(cmd, "ptt ")) {
@@ -1096,8 +1206,41 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         }
         return;
     }
+    if (g_str_equal(cmd, "pll")) {
+        /* f_step is implied by the R divider (f_ref = 14.4 MHz);
+         * channel = N * prescaler + A (prescaler 40 on 2m, 127 on
+         * 70cm - report both interpretations, the test knows its
+         * band) */
+        uint32_t fstep = w->pll_r ? 14400000u / w->pll_r : 0;
+
+        monitor_printf(mon, "pll: N=%u A=%u R=%u lock=%s\n",
+                       w->pll_n, w->pll_a, w->pll_r,
+                       w->pll_lock ? "yes" : "no");
+        if (fstep) {
+            uint32_t ch40 = (uint32_t)w->pll_n * 40 + w->pll_a;
+            uint32_t ch127 = (uint32_t)w->pll_n * 127 + w->pll_a;
+
+            monitor_printf(mon, "  f_step=%u Hz\n", fstep);
+            monitor_printf(mon, "  2m  (P=40):  ch=%u f_vco=%u Hz\n",
+                           ch40, ch40 * fstep);
+            monitor_printf(mon, "  70cm(P=127): ch=%u f_vco=%u Hz\n",
+                           ch127, ch127 * fstep);
+        }
+        return;
+    }
+    if (g_str_equal(cmd, "sr")) {
+        uint8_t o = w->sr_outputs;
+
+        monitor_printf(mon, "shift register: 0x%02x\n", o);
+        monitor_printf(mon,
+            "  audio_pa=%d 9v6=%d txvco=%d pwr_lo=%d ext_alarm=%d "
+            "sel_att=%d mic=%d rx_audio=%d\n",
+            !!(o & 0x01), !!(o & 0x02), !!(o & 0x04), !!(o & 0x08),
+            !!(o & 0x10), !!(o & 0x20), !!(o & 0x40), !!(o & 0x80));
+        return;
+    }
     monitor_printf(mon, "world: unknown subcommand '%s'\n"
                    "  available: show | display | head log [clear] | "
-                   "key <k> | ptt on|off | sql on|off | csq on|off | "
-                   "swb on|off | lock on|off\n", cmd);
+                   "key <k> | pll | sr | ptt on|off | sql on|off | "
+                   "csq on|off | swb on|off | lock on|off\n", cmd);
 }
