@@ -1429,6 +1429,21 @@ SRST
 ERST
 
     {
+        .name       = "world",
+        .args_type  = "cmd:S?",
+        .params     = "show|head log|key|ptt|sql|tone|pll|sr|...",
+        .help       = "control the mcpico world model (radio around the chip)",
+        .cmd        = hmp_world,
+    },
+
+SRST
+``world`` *cmd*
+  Control and inspect the mcpico machine's world model (control head,
+  radio control lines, PLL, audio). Run ``world`` without arguments for
+  the current state, ``world help`` for the verb list.
+ERST
+
+    {
         .name       = "nbd_server_start",
         .args_type  = "all:-a,writable:-w,uri:s",
         .params     = "nbd_server_start [-a] [-w] host:port",
