@@ -91,6 +91,13 @@ struct ARMv7MState {
     MemoryRegion sysreg_ns_mem;
     /* MR providing default PPB behaviour */
     MemoryRegion defaultmem;
+    /* MR + state for DWT (Data Watchpoint and Trace) cycle counter.
+     * QEMU upstream RAZ/WI's all of PPB; the wallbox re-impl's
+     * hal_delay_ms busy-waits on DWT->CYCCNT so we model the two
+     * registers the firmware actually touches. */
+    MemoryRegion dwtmem;
+    uint32_t     dwt_ctrl;          /* only CYCCNTENA (bit 0) is meaningful */
+    int64_t      dwt_cyccnt_base_ns;/* virtual-clock ns when CYCCNT == 0 */
 
     Clock *refclk;
     Clock *cpuclk;

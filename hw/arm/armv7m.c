@@ -20,6 +20,7 @@
 #include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "target/arm/idau.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-features.h"
@@ -246,6 +247,80 @@ static const MemoryRegionOps ppb_default_ops = {
     .valid.max_access_size = 8,
 };
 
+/* ── Minimal DWT (Data Watchpoint and Trace) cycle counter ──────────
+ *
+ *   0x00 CTRL   bit 0  CYCCNTENA  (write to enable / disable counter)
+ *   0x04 CYCCNT free-running 32-bit cycle counter; ticks at the CPU
+ *               clock rate while CYCCNTENA is set.
+ *
+ * Upstream QEMU's armv7m model RAZ/WI's the whole DWT block.  The
+ * wallbox re-impl's hal_delay_ms busy-waits on CYCCNT, so we model
+ * just enough for the cycle counter to advance.  CYCCNT is computed
+ * lazily from QEMU_CLOCK_VIRTUAL on every read so the value tracks
+ * wall-clock progress under -icount shift=auto.
+ *
+ * Assumed CPU clock 200 MHz — matches the wallbox firmware's PLL
+ * programming.  Configurable via a property if other Cortex-M boards
+ * eventually need a different rate. */
+#define ARMV7M_DWT_CPU_CLK_HZ      200000000u
+#define ARMV7M_DWT_CTRL_CYCCNTENA  (1u << 0)
+
+static uint32_t armv7m_dwt_cyccnt_value(ARMv7MState *s)
+{
+    if ((s->dwt_ctrl & ARMV7M_DWT_CTRL_CYCCNTENA) == 0u) {
+        return 0u;
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t elapsed_ns = now - s->dwt_cyccnt_base_ns;
+    if (elapsed_ns < 0) {
+        elapsed_ns = 0;
+    }
+    uint64_t cycles = ((uint64_t)elapsed_ns * ARMV7M_DWT_CPU_CLK_HZ) /
+                      NANOSECONDS_PER_SECOND;
+    return (uint32_t)cycles;
+}
+
+static uint64_t armv7m_dwt_read(void *opaque, hwaddr offset, unsigned size)
+{
+    ARMv7MState *s = ARMV7M(opaque);
+    switch (offset) {
+    case 0x00: return s->dwt_ctrl;
+    case 0x04: return armv7m_dwt_cyccnt_value(s);
+    default:   return 0;
+    }
+}
+
+static void armv7m_dwt_write(void *opaque, hwaddr offset,
+                              uint64_t value, unsigned size)
+{
+    ARMv7MState *s = ARMV7M(opaque);
+    switch (offset) {
+    case 0x00: /* CTRL */
+        if ((s->dwt_ctrl & ARMV7M_DWT_CTRL_CYCCNTENA) == 0u &&
+            (value & ARMV7M_DWT_CTRL_CYCCNTENA) != 0u) {
+            s->dwt_cyccnt_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        }
+        s->dwt_ctrl = (uint32_t)value;
+        break;
+    case 0x04: /* CYCCNT — write re-anchors the base so subsequent
+                * reads return (now - base) wrap-modulo. */
+        s->dwt_cyccnt_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+            (int64_t)((uint64_t)(uint32_t)value *
+                      NANOSECONDS_PER_SECOND / ARMV7M_DWT_CPU_CLK_HZ);
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps armv7m_dwt_ops = {
+    .read = armv7m_dwt_read,
+    .write = armv7m_dwt_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
 static void armv7m_instance_init(Object *obj)
 {
     ARMv7MState *s = ARMV7M(obj);
@@ -428,6 +503,13 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
                           "nvic-default", 0x100000);
     memory_region_add_subregion_overlap(&s->container, 0xe0000000,
                                         &s->defaultmem, -1);
+
+    /* Minimal DWT model — overrides the RAZ/WI defaultmem at
+     * 0xE0001000 for the CTRL and CYCCNT registers. */
+    memory_region_init_io(&s->dwtmem, OBJECT(s), &armv7m_dwt_ops, s,
+                          "armv7m-dwt", 0x10);
+    memory_region_add_subregion_overlap(&s->container, 0xe0001000,
+                                        &s->dwtmem, 0);
 
     /* Wire the NVIC up to the CPU */
     sbd = SYS_BUS_DEVICE(&s->nvic);
