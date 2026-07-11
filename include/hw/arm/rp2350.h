@@ -57,8 +57,9 @@ typedef struct RP2350ApbBlock {
                   uint32_t off, uint32_t val);
 } RP2350ApbBlock;
 
-/* control head (far end of UART1): E1 = protocol-faithful echo/ack model,
- * E2 adds display/LED/arrow rendering and key injection */
+/* control head (far end of UART1): protocol-faithful echo/ack model plus
+ * display/LED/arrow state tracking and key injection (decode tables and
+ * semantics ported from the validated MC70 head shim) */
 typedef struct McpicoHeadState {
     /* echo path back to the firmware, paced at 1200 Bd 7O1 */
     uint8_t  echo_q[64];
@@ -67,7 +68,26 @@ typedef struct McpicoHeadState {
     /* raw log of firmware TX bytes, for `world head log` */
     uint8_t  tx_log[512];
     unsigned tx_log_len;
+    /* rendered display state */
+    char     disp[8];            /* decoded ASCII, ' ' when blank      */
+    uint8_t  disp_blink[8];      /* per-position blink flag            */
+    uint8_t  arrows[8];          /* 0 off / 1 on / 2 blink             */
+    uint8_t  led_yellow;         /* 0 off / 1 on / 2 blink             */
+    uint8_t  led_green;
+    uint8_t  led_red;
+    uint8_t  cursor;
+    int      pending_prefix;     /* 0x4D/4E/4F/5D/5E/5F, -1 = none     */
+    /* key injection: scan codes queued host-side, sent one at a time,
+     * each waiting for the firmware's ack echo */
+    uint8_t  key_q[16];
+    unsigned key_q_len;
+    uint8_t  key_await;          /* scan code awaiting firmware ack    */
 } McpicoHeadState;
+
+/* mcpico_world.c: head display decoder + key helpers */
+void mcpico_head_reset_display(McpicoHeadState *h);
+void mcpico_head_apply_display(McpicoHeadState *h, uint8_t byte);
+int mcpico_head_key_code(const char *name);       /* -1 if unknown */
 
 /* the "world" around the chip */
 typedef struct McpicoWorldState {

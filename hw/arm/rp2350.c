@@ -248,6 +248,19 @@ static void head_echo_timer_cb(void *opaque)
     }
 }
 
+/* start transmission of the next queued key, if idle */
+static void head_try_send_key(RP2350State *s)
+{
+    McpicoHeadState *h = &s->world.head;
+
+    if (h->key_await || h->key_q_len == 0) {
+        return;
+    }
+    h->key_await = h->key_q[0];
+    memmove(h->key_q, h->key_q + 1, --h->key_q_len);
+    head_queue_tx_to_fw(s, h->key_await);
+}
+
 /* firmware transmitted a byte to the head.
  *
  * Protocol semantics per the validated MC70 head shim
@@ -255,7 +268,8 @@ static void head_echo_timer_cb(void *opaque)
  * firmware via sim6303):
  *   0x00          reset ping - respond 0x7e (lcd reset handshake)
  *   0x7e, 0x7f    radio-side ack / key-error - NO response
- *   anything else echo (per-byte ack of the display protocol)
+ *   <key we sent> firmware's ack of a keypress - swallow
+ *   anything else apply to the display state and echo (per-byte ack)
  */
 static void head_rx_from_fw(RP2350State *s, uint8_t byte)
 {
@@ -263,6 +277,12 @@ static void head_rx_from_fw(RP2350State *s, uint8_t byte)
 
     if (h->tx_log_len < sizeof(h->tx_log)) {
         h->tx_log[h->tx_log_len++] = byte;
+    }
+
+    if (h->key_await && byte == h->key_await) {
+        h->key_await = 0;
+        head_try_send_key(s);
+        return;
     }
 
     switch (byte) {
@@ -273,6 +293,7 @@ static void head_rx_from_fw(RP2350State *s, uint8_t byte)
     case 0x7f:
         break;
     default:
+        mcpico_head_apply_display(h, byte);
         head_queue_tx_to_fw(s, byte);
         break;
     }
@@ -875,6 +896,7 @@ static void rp2350_soc_realize(DeviceState *dev, Error **errp)
 
     s->world.head.echo_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, head_echo_timer_cb, s);
+    mcpico_head_reset_display(&s->world.head);
 
     s->timer_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
@@ -944,17 +966,65 @@ static void hmp_world_head_log(Monitor *mon, RP2350State *s, bool clear)
     }
 }
 
+static const char *led_state_str(uint8_t v)
+{
+    return v == 2 ? "blink" : (v == 1 ? "on" : "off");
+}
+
+static void hmp_world_display(Monitor *mon, RP2350State *s)
+{
+    McpicoHeadState *h = &s->world.head;
+    char text[9], blink[9], arrows[9];
+
+    for (int i = 0; i < 8; i++) {
+        text[i] = h->disp[i];
+        blink[i] = h->disp_blink[i] ? '*' : ' ';
+        arrows[i] = h->arrows[i] == 2 ? 'B' : (h->arrows[i] == 1 ? '^' : ' ');
+    }
+    text[8] = blink[8] = arrows[8] = 0;
+
+    monitor_printf(mon, "display: [%s]  cursor=%u\n", text, h->cursor);
+    monitor_printf(mon, "  blink: [%s]\n", blink);
+    monitor_printf(mon, " arrows: [%s]\n", arrows);
+    monitor_printf(mon, "   leds: yellow=%s green=%s red=%s\n",
+                   led_state_str(h->led_yellow),
+                   led_state_str(h->led_green),
+                   led_state_str(h->led_red));
+}
+
+static bool world_parse_onoff(Monitor *mon, const char *arg, bool *out)
+{
+    if (g_str_equal(arg, "on")) {
+        *out = true;
+        return true;
+    }
+    if (g_str_equal(arg, "off")) {
+        *out = false;
+        return true;
+    }
+    monitor_printf(mon, "world: expected on|off, got '%s'\n", arg);
+    return false;
+}
+
 void hmp_world(Monitor *mon, const QDict *qdict)
 {
     RP2350State *s = g_rp2350_soc;
     const char *cmd = qdict_get_try_str(qdict, "cmd");
+    McpicoWorldState *w;
+    bool v;
 
     if (!s) {
         monitor_printf(mon, "world: no mcpico machine present\n");
         return;
     }
+    w = &s->world;
+
     if (!cmd || g_str_equal(cmd, "show")) {
         hmp_world_show(mon, s);
+        return;
+    }
+    if (g_str_equal(cmd, "display")) {
+        hmp_world_display(mon, s);
         return;
     }
     if (g_str_equal(cmd, "head log")) {
@@ -965,6 +1035,55 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         hmp_world_head_log(mon, s, true);
         return;
     }
+    if (g_str_has_prefix(cmd, "key ")) {
+        const char *name = cmd + 4;
+        int code = mcpico_head_key_code(name);
+
+        if (code < 0) {
+            monitor_printf(mon, "world: unknown key '%s' "
+                           "(0-9,*,#,d1-d8,enter,exit,0xNN)\n", name);
+            return;
+        }
+        if (w->head.key_q_len >= ARRAY_SIZE(w->head.key_q)) {
+            monitor_printf(mon, "world: key queue full\n");
+            return;
+        }
+        w->head.key_q[w->head.key_q_len++] = code;
+        head_try_send_key(s);
+        return;
+    }
+    if (g_str_has_prefix(cmd, "ptt ")) {
+        if (world_parse_onoff(mon, cmd + 4, &v)) {
+            w->ptt = v;
+        }
+        return;
+    }
+    if (g_str_has_prefix(cmd, "sql ")) {
+        if (world_parse_onoff(mon, cmd + 4, &v)) {
+            w->sql = v;
+        }
+        return;
+    }
+    if (g_str_has_prefix(cmd, "csq ")) {
+        if (world_parse_onoff(mon, cmd + 4, &v)) {
+            w->csq = v;
+        }
+        return;
+    }
+    if (g_str_has_prefix(cmd, "swb ")) {
+        if (world_parse_onoff(mon, cmd + 4, &v)) {
+            w->swb_off = !v;   /* swb on = radio powered = pin low */
+        }
+        return;
+    }
+    if (g_str_has_prefix(cmd, "lock ")) {
+        if (world_parse_onoff(mon, cmd + 5, &v)) {
+            w->pll_lock = v;
+        }
+        return;
+    }
     monitor_printf(mon, "world: unknown subcommand '%s'\n"
-                   "  available: show | head log | head log clear\n", cmd);
+                   "  available: show | display | head log [clear] | "
+                   "key <k> | ptt on|off | sql on|off | csq on|off | "
+                   "swb on|off | lock on|off\n", cmd);
 }
