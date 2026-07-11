@@ -91,6 +91,7 @@ void mcpico_head_reset_display(McpicoHeadState *h)
     memset(h->disp_blink, 0, sizeof(h->disp_blink));
     h->cursor = 0;
     h->pending_prefix = -1;
+    h->cont_expected = false;
 }
 
 static void head_put_char(McpicoHeadState *h, char ch, bool blink)
@@ -119,9 +120,18 @@ void mcpico_head_apply_display(McpicoHeadState *h, uint8_t byte)
     if (h->pending_prefix >= 0) {
         uint8_t prefix = h->pending_prefix;
         bool blink = prefix >= 0x5d;
+        uint8_t base = prefix & ~0x10u;
 
         h->pending_prefix = -1;
-        head_put_char(h, head_two_byte_char(prefix & ~0x10u, byte), blink);
+        if (base == 0x4e && h->cont_expected) {
+            /* segment bank B of the preceding 0x4D-prefixed char (the
+             * firmware always sends this pair; often payload 0x00, e.g.
+             * for '.') - part of the same cell, no second char */
+            h->cont_expected = false;
+            return;
+        }
+        head_put_char(h, head_two_byte_char(base, byte), blink);
+        h->cont_expected = (base == 0x4d);
         return;
     }
 
@@ -131,6 +141,9 @@ void mcpico_head_apply_display(McpicoHeadState *h, uint8_t byte)
         h->pending_prefix = byte;
         return;
     }
+
+    /* anything other than an immediate 0x4E pair ends a 0x4D sequence */
+    h->cont_expected = false;
 
     /* cursor position */
     if (byte >= 0x60 && byte <= 0x67) {
@@ -210,4 +223,67 @@ int mcpico_head_key_code(const char *name)
         }
     }
     return -1;
+}
+
+/*
+ * Estimate the dominant tone in a PWM duty-capture ring by counting
+ * mean crossings (robust for the clean DDS sine/rectangle outputs).
+ * Returns 0.0 if there is no signal worth measuring; *ampl_out gets
+ * the half peak-to-peak amplitude in duty counts.
+ */
+double mcpico_estimate_tone_hz(const uint16_t *ring, unsigned count,
+                               unsigned widx, unsigned ring_size,
+                               double sample_hz, double *ampl_out)
+{
+    unsigned n = MIN(count, ring_size);
+    double mean = 0.0;
+    unsigned vmin = 0xffff, vmax = 0;
+    unsigned crossings = 0;
+    int first_cross = -1, last_cross = -1;
+    bool prev_above = false;
+
+    if (ampl_out) {
+        *ampl_out = 0.0;
+    }
+    if (n < 16) {
+        return 0.0;
+    }
+
+    /* oldest sample first */
+    unsigned start = (widx + ring_size - n) % ring_size;
+
+    for (unsigned i = 0; i < n; i++) {
+        uint16_t v = ring[(start + i) % ring_size];
+
+        mean += v;
+        vmin = MIN(vmin, (unsigned)v);
+        vmax = MAX(vmax, (unsigned)v);
+    }
+    mean /= n;
+
+    if (ampl_out) {
+        *ampl_out = (vmax - vmin) / 2.0;
+    }
+    if (vmax - vmin < 8) {
+        return 0.0;                          /* flat line */
+    }
+
+    for (unsigned i = 0; i < n; i++) {
+        bool above = ring[(start + i) % ring_size] > mean;
+
+        if (i > 0 && above != prev_above) {
+            crossings++;
+            last_cross = i;
+            if (first_cross < 0) {
+                first_cross = i;
+            }
+        }
+        prev_above = above;
+    }
+
+    if (crossings < 2 || last_cross <= first_cross) {
+        return 0.0;
+    }
+    /* (crossings - 1) half periods between first and last crossing */
+    return (crossings - 1) * sample_hz / (2.0 * (last_cross - first_cross));
 }

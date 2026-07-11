@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/bswap.h"
@@ -288,6 +289,12 @@ static void head_key_timer_cb(void *opaque)
  *   0x7e, 0x7f    radio-side ack / key-error - NO response
  *   <key we sent> firmware's ack of a keypress - swallow
  *   anything else apply to the display state and echo (per-byte ack)
+ *
+ * These rules apply to COMMAND bytes only. The payload byte of a
+ * two-byte extended char is consumed as data and echo-acked verbatim:
+ * the firmware sends 0x4e 0x00 (segment bank B, all off) for every
+ * '.' and expects the 0x00 echoed like any other data byte - a
+ * stateless 0x00 -> 0x7e response deadlocks its ack retry loop.
  */
 static void head_rx_from_fw(RP2350State *s, uint8_t byte)
 {
@@ -298,13 +305,20 @@ static void head_rx_from_fw(RP2350State *s, uint8_t byte)
         h->tx_log[h->tx_log_len++] = byte;
     }
 
+    if (h->pending_prefix >= 0) {
+        mcpico_head_apply_display(h, byte);
+        head_queue_tx_to_fw(s, byte);
+        return;
+    }
+
     if (h->key_await && byte == h->key_await) {
         h->key_await = 0;
-        /* real-head inter-key time before the next queued key */
+        /* inter-key time before the next queued key (up to ~5 keys/s;
+         * the line-quiet gate still throttles during display redraws) */
         if (h->key_q_len) {
             timer_mod(h->key_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      158 * 1000 * 1000);
+                      100 * 1000 * 1000);
         }
         return;
     }
@@ -434,8 +448,137 @@ static uint32_t sysinfo_read(RP2350State *s, RP2350ApbBlock *b, uint32_t off)
     return b->regs[off >> 2];
 }
 
-#define ADC_CS_READY  (1u << 8)
-#define ADC_FCS_EMPTY (1u << 8)
+/* ------------------------------------------------------------------ */
+/* PWM: register file + 50 kHz wrap IRQ (the firmware's DDS timebase)  */
+/* Slice 6 (GP28, chan A) carries the PL tone and the wrap IRQ;        */
+/* slice 5 chan B (GP27) carries the SEL tone.                         */
+
+#define PWM_SLICE_PL   6
+#define PWM_SLICE_SEL  5
+#define PWM_REG_EN     0xf0
+#define PWM_REG_INTR   0xf4
+#define PWM_REG_INTE0  0xf8
+#define PWM_REG_INTF0  0xfc
+#define PWM_REG_INTS0  0x100
+#define PWM_CC(slice)  ((slice) * 0x14 + 0x0c)
+#define PWM_TOP(slice) ((slice) * 0x14 + 0x10)
+
+static RP2350ApbBlock *rp2350_block(RP2350State *s, const char *name);
+
+static void pwm_update_irq(RP2350State *s)
+{
+    RP2350ApbBlock *b = rp2350_block(s, "pwm");
+    uint32_t inte = b->regs[PWM_REG_INTE0 >> 2];
+    uint32_t intf = b->regs[PWM_REG_INTF0 >> 2];
+
+    qemu_set_irq(s->irq_pwm, ((s->pwm_intr_raw | intf) & inte) != 0);
+}
+
+static void pwm_wrap_rearm(RP2350State *s)
+{
+    RP2350ApbBlock *b = rp2350_block(s, "pwm");
+    uint32_t top = b->regs[PWM_TOP(PWM_SLICE_PL) >> 2] & 0xffffu;
+    /* 150 MHz PWM clock (DIV=1 as programmed by the firmware) */
+    int64_t period_ns = (int64_t)(top + 1) * 1000 / 150;
+
+    if (period_ns < 1000) {
+        period_ns = 1000;                    /* safety floor */
+    }
+    timer_mod(s->pwm_wrap_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period_ns);
+}
+
+static bool pwm_wrap_active(RP2350State *s)
+{
+    RP2350ApbBlock *b = rp2350_block(s, "pwm");
+
+    return (b->regs[PWM_REG_EN >> 2] & (1u << PWM_SLICE_PL)) &&
+           (b->regs[PWM_REG_INTE0 >> 2] & (1u << PWM_SLICE_PL));
+}
+
+static void pwm_wrap_timer_cb(void *opaque)
+{
+    RP2350State *s = opaque;
+    RP2350ApbBlock *b = rp2350_block(s, "pwm");
+    McpicoWorldState *w = &s->world;
+
+    if (!pwm_wrap_active(s)) {
+        return;
+    }
+
+    /* capture both tone outputs (duty values written by the DDS) */
+    w->pl_ring[w->ring_widx] =
+        b->regs[PWM_CC(PWM_SLICE_PL) >> 2] & 0xffffu;         /* chan A */
+    w->sel_ring[w->ring_widx] =
+        (b->regs[PWM_CC(PWM_SLICE_SEL) >> 2] >> 16) & 0xffffu; /* chan B */
+    w->ring_widx = (w->ring_widx + 1) % ARRAY_SIZE(w->pl_ring);
+    if (w->ring_count < ARRAY_SIZE(w->pl_ring)) {
+        w->ring_count++;
+    }
+
+    s->pwm_intr_raw |= 1u << PWM_SLICE_PL;
+    pwm_update_irq(s);
+    pwm_wrap_rearm(s);
+}
+
+static uint32_t pwm_read(RP2350State *s, RP2350ApbBlock *b, uint32_t off)
+{
+    switch (off) {
+    case PWM_REG_INTR:
+        return s->pwm_intr_raw;
+    case PWM_REG_INTS0:
+        return (s->pwm_intr_raw | b->regs[PWM_REG_INTF0 >> 2]) &
+               b->regs[PWM_REG_INTE0 >> 2];
+    default:
+        return b->regs[off >> 2];
+    }
+}
+
+static void pwm_write(RP2350State *s, RP2350ApbBlock *b,
+                      uint32_t off, uint32_t val)
+{
+    bool was_active = pwm_wrap_active(s);
+
+    switch (off) {
+    case PWM_REG_INTR:                       /* write-1-clear */
+        s->pwm_intr_raw &= ~val;
+        pwm_update_irq(s);
+        return;
+    case PWM_REG_INTE0:
+    case PWM_REG_INTF0:
+    case PWM_REG_EN:
+        b->regs[off >> 2] = val;
+        pwm_update_irq(s);
+        if (!was_active && pwm_wrap_active(s)) {
+            s->world.ring_count = 0;
+            s->world.ring_widx = 0;
+            pwm_wrap_rearm(s);
+        }
+        return;
+    default:
+        b->regs[off >> 2] = val;
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* ADC + autonomous sample pipeline (wallbox pattern): while the ADC   */
+/* free-runs and a DMA channel waits on DREQ_ADC, a 10 ms timer        */
+/* synthesizes the block from the world audio source and completes the */
+/* transfer wholesale.                                                 */
+
+#define ADC_CS_EN         (1u << 0)
+#define ADC_CS_START_MANY (1u << 3)
+#define ADC_CS_READY      (1u << 8)
+#define ADC_FCS_EMPTY     (1u << 8)
+#define DREQ_ADC          48u
+#define ADC_BLOCK_NS      (10 * 1000 * 1000)
+
+static void adc_timer_rearm(RP2350State *s)
+{
+    timer_mod(s->adc_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ADC_BLOCK_NS);
+}
 
 static uint32_t adc_read(RP2350State *s, RP2350ApbBlock *b, uint32_t off)
 {
@@ -449,6 +592,21 @@ static uint32_t adc_read(RP2350State *s, RP2350ApbBlock *b, uint32_t off)
     default:
         return b->regs[off >> 2];
     }
+}
+
+static void adc_write(RP2350State *s, RP2350ApbBlock *b,
+                      uint32_t off, uint32_t val)
+{
+    if (off == 0x0) {
+        bool was_running = b->regs[0] & ADC_CS_START_MANY;
+
+        b->regs[0] = val;
+        if (!was_running && (val & ADC_CS_START_MANY)) {
+            adc_timer_rearm(s);
+        }
+        return;
+    }
+    b->regs[off >> 2] = val;
 }
 
 /* TIMER0: TIMERAWL/H free-running microseconds from the virtual clock;
@@ -481,6 +639,96 @@ static uint32_t bootram_read(RP2350State *s, RP2350ApbBlock *b, uint32_t off)
         return 1;
     }
     return b->regs[off >> 2];
+}
+
+/* ------------------------------------------------------------------ */
+/* flash overlay: persist guest flash writes across QEMU runs.         */
+/* File layout: 256-byte header ("MCPIFLSH", version, sector size,     */
+/* dirty bitmap for 1024 x 4 KB sectors) + sector slots at             */
+/* 0x100 + sector_index * 4096.                                        */
+
+#define OVERLAY_MAGIC        "MCPIFLSH"
+#define OVERLAY_HDR_SIZE     256
+#define OVERLAY_SECTOR_SIZE  4096u
+#define OVERLAY_NSECTORS     (RP2350_FLASH_SIZE / OVERLAY_SECTOR_SIZE)
+#define OVERLAY_BITMAP_OFF   32
+
+static void rp2350_overlay_write_header(RP2350State *s)
+{
+    uint8_t hdr[OVERLAY_HDR_SIZE] = { 0 };
+
+    memcpy(hdr, OVERLAY_MAGIC, 8);
+    stl_le_p(&hdr[8], 1);                    /* version */
+    stl_le_p(&hdr[12], OVERLAY_SECTOR_SIZE);
+    stl_le_p(&hdr[16], OVERLAY_NSECTORS);
+    memcpy(&hdr[OVERLAY_BITMAP_OFF], s->overlay_bitmap,
+           sizeof(s->overlay_bitmap));
+    if (pwrite(s->overlay_fd, hdr, sizeof(hdr), 0) != sizeof(hdr)) {
+        warn_report("mcpico: flash-overlay header write failed");
+    }
+}
+
+int rp2350_flash_overlay_init(RP2350State *s, const char *path)
+{
+    uint8_t hdr[OVERLAY_HDR_SIZE];
+    uint8_t *flash = memory_region_get_ram_ptr(&s->flash);
+
+    s->overlay_fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (s->overlay_fd < 0) {
+        error_report("mcpico: cannot open flash overlay '%s': %s",
+                     path, strerror(errno));
+        return -1;
+    }
+
+    if (pread(s->overlay_fd, hdr, sizeof(hdr), 0) == sizeof(hdr) &&
+        memcmp(hdr, OVERLAY_MAGIC, 8) == 0) {
+        /* existing overlay: apply dirty sectors over the loaded image */
+        memcpy(s->overlay_bitmap, &hdr[OVERLAY_BITMAP_OFF],
+               sizeof(s->overlay_bitmap));
+        for (unsigned sec = 0; sec < OVERLAY_NSECTORS; sec++) {
+            if (s->overlay_bitmap[sec / 8] & (1u << (sec % 8))) {
+                if (pread(s->overlay_fd, flash + sec * OVERLAY_SECTOR_SIZE,
+                          OVERLAY_SECTOR_SIZE,
+                          OVERLAY_HDR_SIZE +
+                          (off_t)sec * OVERLAY_SECTOR_SIZE) !=
+                    OVERLAY_SECTOR_SIZE) {
+                    error_report("mcpico: flash overlay '%s': short read "
+                                 "of sector %u", path, sec);
+                    return -1;
+                }
+            }
+        }
+    } else {
+        /* fresh overlay file */
+        memset(s->overlay_bitmap, 0, sizeof(s->overlay_bitmap));
+        rp2350_overlay_write_header(s);
+    }
+    return 0;
+}
+
+/* record all sectors touched by a completed flash op */
+static void rp2350_overlay_record(RP2350State *s, uint32_t addr,
+                                  uint32_t size)
+{
+    const uint8_t *flash = memory_region_get_ram_ptr(&s->flash);
+    unsigned first = addr / OVERLAY_SECTOR_SIZE;
+    unsigned last = (addr + size - 1) / OVERLAY_SECTOR_SIZE;
+
+    if (s->overlay_fd < 0) {
+        return;
+    }
+    for (unsigned sec = first; sec <= last && sec < OVERLAY_NSECTORS;
+         sec++) {
+        if (pwrite(s->overlay_fd, flash + sec * OVERLAY_SECTOR_SIZE,
+                   OVERLAY_SECTOR_SIZE,
+                   OVERLAY_HDR_SIZE + (off_t)sec * OVERLAY_SECTOR_SIZE) !=
+            OVERLAY_SECTOR_SIZE) {
+            warn_report("mcpico: flash-overlay sector %u write failed", sec);
+            continue;
+        }
+        s->overlay_bitmap[sec / 8] |= 1u << (sec % 8);
+    }
+    rp2350_overlay_write_header(s);
 }
 
 /* fake-bootrom flash doorbell */
@@ -524,7 +772,7 @@ static void flashctl_execute(RP2350State *s, uint32_t op)
     }
     cpu_physical_memory_write(RP2350_FLASH_BASE + addr, buf, size);
     g_free(buf);
-    /* flash-overlay recording lands here (milestone E3) */
+    rp2350_overlay_record(s, addr, size);
 }
 
 static uint32_t flashctl_read(RP2350State *s, RP2350ApbBlock *b, uint32_t off)
@@ -603,8 +851,8 @@ static const RP2350BlockDef block_defs[] = {
     { "pll_sys",    0x40050000, pll_read,        block_write_echo },
     { "pll_usb",    0x40058000, pll_read,        block_write_echo },
     { "uart1",      0x40078000, uart1_read,      uart1_write      },
-    { "adc",        0x400a0000, adc_read,        block_write_echo },
-    { "pwm",        0x400a8000, block_read_echo, block_write_echo },
+    { "adc",        0x400a0000, adc_read,        adc_write        },
+    { "pwm",        0x400a8000, pwm_read,        pwm_write        },
     { "timer0",     0x400b0000, timer0_read,     block_write_echo },
     { "qmi",        0x400d0000, block_read_echo, block_write_echo },
     { "watchdog",   0x400d8000, block_read_echo, block_write_echo },
@@ -612,6 +860,16 @@ static const RP2350BlockDef block_defs[] = {
     { "ticks",      0x40108000, block_read_echo, block_write_echo },
     { "flashctl",   RP2350_FLASHCTL_BASE, flashctl_read, flashctl_write },
 };
+
+static RP2350ApbBlock *rp2350_block(RP2350State *s, const char *name)
+{
+    for (unsigned i = 0; i < s->num_blocks; i++) {
+        if (g_str_equal(s->blocks[i].name, name)) {
+            return &s->blocks[i];
+        }
+    }
+    g_assert_not_reached();
+}
 
 /* ------------------------------------------------------------------ */
 /* SIO (not alias-decoded; SET/CLR/XOR are explicit registers)         */
@@ -667,6 +925,20 @@ static void sio_gpio_changed(RP2350State *s, uint32_t old_out,
     McpicoWorldState *w = &s->world;
     bool clk_old = (old_out >> PIN_SBUS_CLK) & 1u;
     bool clk_new = (s->gpio_out >> PIN_SBUS_CLK) & 1u;
+
+    /* external-watchdog service monitor: the firmware toggles the data
+     * line direction (~2 ms cadence, subs.c watchdog_toggle_ms) */
+    if ((old_oe ^ s->gpio_oe) & (1u << PIN_SBUS_DATA)) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        if (w->wd_last_ns) {
+            w->wd_prev_gap_ns = now - w->wd_last_ns;
+            if (w->wd_prev_gap_ns > w->wd_max_gap_ns) {
+                w->wd_max_gap_ns = w->wd_prev_gap_ns;
+            }
+        }
+        w->wd_last_ns = now;
+    }
 
     /* every device's internal shift register samples the data line on
      * every clock rising edge; older bits fall out the far end */
@@ -761,7 +1033,34 @@ static const MemoryRegionOps sio_ops = {
 };
 
 /* ------------------------------------------------------------------ */
-/* DMA (register acceptance in E1; the ADC fast path arrives in E3)    */
+/* DMA: the register subset + semantics the firmware's ADC ping-pong   */
+/* uses (write_addr/trans_count/ctrl incl. CHAIN_TO+TREQ_SEL+BUSY,     */
+/* multi-channel trigger, abort, INTE0/INTS0 -> IRQ 10)                */
+
+#define DMA_CTRL_EN        (1u << 0)
+#define DMA_CTRL_BUSY      (1u << 26)
+#define DMA_CTRL_CHAIN_LSB 13
+#define DMA_CTRL_CHAIN_MSK 0xfu
+#define DMA_CTRL_TREQ_LSB  17
+#define DMA_CTRL_TREQ_MSK  0x3fu
+#define DMA_REG_INTR       0x400
+#define DMA_REG_INTE0      0x404
+#define DMA_REG_INTS0      0x40c
+#define DMA_REG_MULTI_TRIG 0x450
+#define DMA_REG_CHAN_ABORT 0x464
+
+static inline uint32_t *dma_ch_reg(RP2350State *s, unsigned ch,
+                                   unsigned reg_off)
+{
+    return &s->dma_regs[(ch * 0x40 + reg_off) >> 2];
+}
+
+static void dma_update_irq(RP2350State *s)
+{
+    uint32_t inte0 = s->dma_regs[DMA_REG_INTE0 >> 2];
+
+    qemu_set_irq(s->irq_dma, (s->dma_intr_raw & inte0) != 0);
+}
 
 static uint64_t dma_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -771,14 +1070,22 @@ static uint64_t dma_read(void *opaque, hwaddr addr, unsigned size)
     if (off < RP2350_NUM_DMA_CH * 0x40) {
         uint32_t ch_off = off & 0x3f;
         uint32_t ch = off >> 6;
-        /* AL1_CTRL (0x10) aliases CTRL (0x0c); BUSY reads 0 in E1 */
-        if (ch_off == 0x10) {
+
+        if (ch_off == 0x10) {                /* AL1_CTRL aliases CTRL */
             ch_off = 0x0c;
         }
-        return s->dma_regs[(ch * 0x40 + ch_off) >> 2];
+        if (ch_off == 0x0c) {
+            return *dma_ch_reg(s, ch, 0x0c) |
+                   ((s->dma_busy >> ch) & 1u ? DMA_CTRL_BUSY : 0);
+        }
+        return *dma_ch_reg(s, ch, ch_off);
     }
     switch (off) {
-    case 0x464:                              /* CHAN_ABORT: none in flight */
+    case DMA_REG_INTR:
+        return s->dma_intr_raw;
+    case DMA_REG_INTS0:
+        return s->dma_intr_raw & s->dma_regs[DMA_REG_INTE0 >> 2];
+    case DMA_REG_CHAN_ABORT:                 /* aborts complete instantly */
         return 0;
     default:
         return s->dma_regs[off >> 2];
@@ -805,20 +1112,105 @@ static void dma_write(void *opaque, hwaddr addr, uint64_t value,
     if (off < RP2350_NUM_DMA_CH * 0x40) {
         uint32_t ch_off = off & 0x3f;
         uint32_t ch = off >> 6;
+
         if (ch_off == 0x10) {                /* AL1_CTRL -> CTRL */
             ch_off = 0x0c;
         }
-        s->dma_regs[(ch * 0x40 + ch_off) >> 2] = val;
+        if (ch_off == 0x0c) {
+            val &= ~DMA_CTRL_BUSY;           /* BUSY is not writable */
+        }
+        *dma_ch_reg(s, ch, ch_off) = val;
         return;
     }
     switch (off) {
-    case 0x40c:                              /* INTS0: write-1-clear */
-        s->dma_regs[off >> 2] &= ~val;
+    case DMA_REG_INTR:
+    case DMA_REG_INTS0:                      /* write-1-clear */
+        s->dma_intr_raw &= ~val;
+        dma_update_irq(s);
+        break;
+    case DMA_REG_INTE0:
+        s->dma_regs[off >> 2] = val;
+        dma_update_irq(s);
+        break;
+    case DMA_REG_MULTI_TRIG:
+        for (unsigned ch = 0; ch < RP2350_NUM_DMA_CH; ch++) {
+            if ((val & (1u << ch)) &&
+                (*dma_ch_reg(s, ch, 0x0c) & DMA_CTRL_EN)) {
+                s->dma_busy |= 1u << ch;
+            }
+        }
+        break;
+    case DMA_REG_CHAN_ABORT:
+        s->dma_busy &= ~val;
         break;
     default:
         s->dma_regs[off >> 2] = val;
         break;
     }
+}
+
+/* the 10 ms block source: fill the DREQ_ADC-paced busy channel from
+ * the world audio generator and complete the transfer */
+static void adc_block_timer_cb(void *opaque)
+{
+    RP2350State *s = opaque;
+    RP2350ApbBlock *adc = rp2350_block(s, "adc");
+    McpicoWorldState *w = &s->world;
+    int ch = -1;
+
+    if (!(adc->regs[0] & ADC_CS_START_MANY)) {
+        return;                              /* ADC stopped */
+    }
+
+    for (unsigned c = 0; c < RP2350_NUM_DMA_CH; c++) {
+        uint32_t ctrl = *dma_ch_reg(s, c, 0x0c);
+
+        if ((s->dma_busy & (1u << c)) &&
+            ((ctrl >> DMA_CTRL_TREQ_LSB) & DMA_CTRL_TREQ_MSK) == DREQ_ADC) {
+            ch = c;
+            break;
+        }
+    }
+
+    if (ch >= 0) {
+        uint32_t count = *dma_ch_reg(s, ch, 0x08);
+        uint32_t waddr = *dma_ch_reg(s, ch, 0x04);
+        uint32_t ctrl = *dma_ch_reg(s, ch, 0x0c);
+        uint32_t chain = (ctrl >> DMA_CTRL_CHAIN_LSB) & DMA_CTRL_CHAIN_MSK;
+
+        if (count > 0 && count <= 4096) {
+            uint16_t *buf = g_new(uint16_t, count);
+
+            for (uint32_t i = 0; i < count; i++) {
+                double v = 2048.0;
+
+                if (w->tone_ampl > 0.0 && w->tone_hz > 0.0) {
+                    v += w->tone_ampl * sin(w->tone_phase);
+                    w->tone_phase += 2.0 * M_PI * w->tone_hz / 50000.0;
+                    if (w->tone_phase > 2.0 * M_PI) {
+                        w->tone_phase -= 2.0 * M_PI;
+                    }
+                }
+                buf[i] = (uint16_t)v & 0xfffu;
+            }
+            cpu_physical_memory_write(waddr, buf, count * 2);
+            g_free(buf);
+
+            *dma_ch_reg(s, ch, 0x04) = waddr + count * 2;
+            *dma_ch_reg(s, ch, 0x08) = 0;
+        }
+
+        /* complete: clear BUSY, raise the channel's IRQ0 flag, chain */
+        s->dma_busy &= ~(1u << ch);
+        s->dma_intr_raw |= 1u << ch;
+        dma_update_irq(s);
+        if (chain != (uint32_t)ch &&
+            (*dma_ch_reg(s, chain, 0x0c) & DMA_CTRL_EN)) {
+            s->dma_busy |= 1u << chain;
+        }
+    }
+
+    adc_timer_rearm(s);
 }
 
 static const MemoryRegionOps dma_ops = {
@@ -987,6 +1379,15 @@ static void rp2350_soc_realize(DeviceState *dev, Error **errp)
         timer_new_ns(QEMU_CLOCK_VIRTUAL, pll_lock_timer_cb, s);
     s->world.head.key_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, head_key_timer_cb, s);
+    s->pwm_wrap_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, pwm_wrap_timer_cb, s);
+    s->adc_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, adc_block_timer_cb, s);
+
+    s->irq_pwm = qdev_get_gpio_in(armv7m, RP2350_IRQ_PWM_WRAP_0);
+    s->irq_dma = qdev_get_gpio_in(armv7m, RP2350_IRQ_DMA_0);
+
+    s->overlay_fd = -1;
 
     s->timer_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
@@ -1176,6 +1577,17 @@ void hmp_world(Monitor *mon, const QDict *qdict)
         }
         return;
     }
+    if (g_str_equal(cmd, "keyq")) {
+        /* injection progress, for host-side synchronization */
+        if (w->head.key_await) {
+            monitor_printf(mon, "keyq: queued=%u await=0x%02x\n",
+                           w->head.key_q_len, w->head.key_await);
+        } else {
+            monitor_printf(mon, "keyq: queued=%u await=none\n",
+                           w->head.key_q_len);
+        }
+        return;
+    }
     if (g_str_has_prefix(cmd, "ptt ")) {
         if (world_parse_onoff(mon, cmd + 4, &v)) {
             w->ptt = v;
@@ -1239,8 +1651,64 @@ void hmp_world(Monitor *mon, const QDict *qdict)
             !!(o & 0x10), !!(o & 0x20), !!(o & 0x40), !!(o & 0x80));
         return;
     }
+    if (g_str_has_prefix(cmd, "tone ")) {
+        /* "tone <hz> <ampl>" or "tone off"; ampl in ADC counts */
+        double hz = 0, ampl = 0;
+
+        if (!g_str_equal(cmd + 5, "off") &&
+            sscanf(cmd + 5, "%lf %lf", &hz, &ampl) != 2) {
+            monitor_printf(mon, "world: usage: tone <hz> <ampl> | tone off\n");
+            return;
+        }
+        w->tone_hz = hz;
+        w->tone_ampl = ampl;
+        monitor_printf(mon, "adc source: %.1f Hz, ampl %.0f counts\n",
+                       w->tone_hz, w->tone_ampl);
+        return;
+    }
+    if (g_str_equal(cmd, "txtone")) {
+        double pl_ampl, sel_ampl;
+        double pl_hz = mcpico_estimate_tone_hz(w->pl_ring, w->ring_count,
+                                               w->ring_widx,
+                                               ARRAY_SIZE(w->pl_ring),
+                                               50000.0, &pl_ampl);
+        double sel_hz = mcpico_estimate_tone_hz(w->sel_ring, w->ring_count,
+                                                w->ring_widx,
+                                                ARRAY_SIZE(w->sel_ring),
+                                                50000.0, &sel_ampl);
+
+        monitor_printf(mon, "txtone: samples=%u pl=%.2f Hz (ampl %.0f) "
+                       "sel=%.2f Hz (ampl %.0f)\n",
+                       w->ring_count, pl_hz, pl_ampl, sel_hz, sel_ampl);
+        return;
+    }
+    if (g_str_equal(cmd, "wd")) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        monitor_printf(mon, "watchdog: last_service=%.1f ms ago, "
+                       "prev_gap=%.1f ms, max_gap=%.1f ms\n",
+                       w->wd_last_ns ? (now - w->wd_last_ns) / 1e6 : -1.0,
+                       w->wd_prev_gap_ns / 1e6, w->wd_max_gap_ns / 1e6);
+        return;
+    }
+    if (g_str_equal(cmd, "flash show")) {
+        unsigned dirty = 0;
+
+        monitor_printf(mon, "flash overlay: %s\n",
+                       s->overlay_fd >= 0 ? "attached" : "none");
+        for (unsigned sec = 0; sec < OVERLAY_NSECTORS; sec++) {
+            if (s->overlay_bitmap[sec / 8] & (1u << (sec % 8))) {
+                monitor_printf(mon, "  sector %4u @ flash 0x%06x dirty\n",
+                               sec, sec * OVERLAY_SECTOR_SIZE);
+                dirty++;
+            }
+        }
+        monitor_printf(mon, "  %u dirty sector(s)\n", dirty);
+        return;
+    }
     monitor_printf(mon, "world: unknown subcommand '%s'\n"
                    "  available: show | display | head log [clear] | "
-                   "key <k> | pll | sr | ptt on|off | sql on|off | "
+                   "key <k...> | keyq | pll | sr | tone <hz> <ampl> | txtone | "
+                   "wd | flash show | ptt on|off | sql on|off | "
                    "csq on|off | swb on|off | lock on|off\n", cmd);
 }

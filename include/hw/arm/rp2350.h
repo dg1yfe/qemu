@@ -15,6 +15,7 @@
 #define HW_ARM_RP2350_H
 
 #include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
 #include "hw/arm/armv7m.h"
 #include "hw/core/clock.h"
 #include "qemu/timer.h"
@@ -79,10 +80,14 @@ typedef struct McpicoHeadState {
     uint8_t  led_red;
     uint8_t  cursor;
     int      pending_prefix;     /* 0x4D/4E/4F/5D/5E/5F, -1 = none     */
+    bool     cont_expected;      /* a 0x4D-prefixed char was just
+                                    rendered; the firmware always follows
+                                    it with a 0x4E pair (segment bank B)
+                                    that must not render a second char */
     /* key injection: scan codes queued host-side, sent one at a time,
-     * each waiting for the firmware's ack echo, then the real head's
-     * inter-key time (~158 ms) before the next one - the firmware's
-     * key queue is one deep and acks even when full */
+     * each waiting for the firmware's ack echo plus an inter-key time
+     * (~100 ms, about 5 keys/s) - the firmware's key queue is one deep
+     * and acks even when full */
     uint8_t  key_q[16];
     unsigned key_q_len;
     uint8_t  key_await;          /* scan code awaiting firmware ack    */
@@ -125,7 +130,27 @@ typedef struct McpicoWorldState {
     bool hub_idle;     /* GP13 */
     bool test_idle;    /* GP3  */
     bool f1_sense;     /* GP9  */
+    /* audio source for the ADC (RX path): tone + phase accumulator */
+    double tone_hz;
+    double tone_ampl;            /* ADC counts around mid-scale (2048)  */
+    double tone_phase;
+    /* PWM duty capture (TX path): PL (GP28/slice 6A) and SEL
+     * (GP27/slice 5B) sampled at every wrap while the DDS runs */
+    uint16_t pl_ring[4096];
+    uint16_t sel_ring[4096];
+    unsigned ring_widx;
+    unsigned ring_count;
+    /* external-watchdog service monitor (SBUS data line direction
+     * toggles, subs.c watchdog_toggle_ms) */
+    int64_t wd_last_ns;
+    int64_t wd_prev_gap_ns;
+    int64_t wd_max_gap_ns;
 } McpicoWorldState;
+
+/* mcpico_world.c: tone estimation over a duty-capture ring */
+double mcpico_estimate_tone_hz(const uint16_t *ring, unsigned count,
+                               unsigned widx, unsigned ring_size,
+                               double sample_hz, double *ampl_out);
 
 struct RP2350State {
     SysBusDevice parent_obj;
@@ -156,11 +181,26 @@ struct RP2350State {
     uint8_t  uart_rx_byte;
     bool     uart_rx_valid;
 
-    /* DMA register file (16 ch x 0x40 + control block) */
+    /* DMA register file (16 ch x 0x40 + control block) + live state */
     uint32_t dma_regs[0x1000 / 4];
+    uint32_t dma_busy;                         /* per-channel BUSY      */
+    uint32_t dma_intr_raw;                     /* raw completion flags  */
+    qemu_irq irq_dma;
+
+    /* PWM interrupt state + 50 kHz wrap timer (DDS timebase) */
+    uint32_t pwm_intr_raw;
+    qemu_irq irq_pwm;
+    QEMUTimer *pwm_wrap_timer;
+
+    /* ADC autonomous block source (10 ms of samples per tick) */
+    QEMUTimer *adc_timer;
 
     /* fake-bootrom flash doorbell */
     uint32_t flashctl[4];                      /* ADDR SIZE SRC CTRL */
+
+    /* flash overlay (persistence across QEMU runs) */
+    int overlay_fd;                            /* -1 = none            */
+    uint8_t overlay_bitmap[128];               /* 1024 sectors x 4 KB  */
 
     /* virtual-time base for TIMER0 (us since machine start) */
     int64_t timer_base_ns;
@@ -170,5 +210,6 @@ struct RP2350State {
 
 /* board -> SoC */
 void rp2350_load_firmware(RP2350State *s, const char *filename);
+int rp2350_flash_overlay_init(RP2350State *s, const char *path);
 
 #endif /* HW_ARM_RP2350_H */

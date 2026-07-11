@@ -65,6 +65,15 @@ static void mcpico_init(MachineState *machine)
     }
     rp2350_load_firmware(&m->soc, machine->kernel_filename);
 
+    /* apply persisted flash sectors over the loaded image */
+    {
+        const char *overlay = qemu_get_flash_overlay_path();
+
+        if (overlay && rp2350_flash_overlay_init(&m->soc, overlay) != 0) {
+            exit(1);
+        }
+    }
+
     qemu_register_reset(mcpico_cpu_reset, ARM_CPU(first_cpu));
 }
 
