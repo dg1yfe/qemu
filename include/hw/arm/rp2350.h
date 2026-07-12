@@ -135,9 +135,15 @@ typedef struct McpicoWorldState {
     double tone_ampl;            /* ADC counts around mid-scale (2048)  */
     double tone_phase;
     /* PWM duty capture (TX path): PL (GP28/slice 6A) and SEL
-     * (GP27/slice 5B) sampled at every wrap while the DDS runs */
-    uint16_t pl_ring[4096];
-    uint16_t sel_ring[4096];
+     * (GP27/slice 5B) sampled at every wrap while the DDS runs.
+     * Depth sets the FFT frequency resolution of `world txtone`:
+     * adjacent EIA CTCSS tones are only 2.4 Hz apart at the low end
+     * (67.0 / 69.4 Hz), so with fs = 50 kHz the ring must hold 65536
+     * samples (1.31 s) for 0.76 Hz raw bins - three bins between
+     * adjacent tones even before peak interpolation. */
+#define MCPICO_TONE_RING_LEN 65536
+    uint16_t pl_ring[MCPICO_TONE_RING_LEN];
+    uint16_t sel_ring[MCPICO_TONE_RING_LEN];
     unsigned ring_widx;
     unsigned ring_count;
     /* external-watchdog service monitor (SBUS data line direction

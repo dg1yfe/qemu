@@ -273,10 +273,12 @@ static void fft_radix2(double *re, double *im, unsigned n)
 /*
  * Estimate the dominant tone in a PWM duty-capture ring: Hann-windowed
  * FFT over the newest power-of-two window, dominant bin refined by
- * parabolic interpolation on the log magnitudes (sub-bin accuracy; the
- * 4096-sample ring at 50 kHz has 12.2 Hz bins, the interpolated peak
- * of a clean DDS tone lands well under 1 Hz off).  Individual peaks
- * stay separable, so a dual-tone (DTMF) check can reuse the spectrum.
+ * parabolic interpolation on the log magnitudes.  The full ring
+ * (MCPICO_TONE_RING_LEN = 65536 samples at 50 kHz) gives 0.76 Hz raw
+ * bins - enough to separate adjacent CTCSS tones (2.4 Hz apart at the
+ * low end) outright; the interpolated peak of a clean DDS tone lands
+ * in the millihertz.  Individual peaks stay separable, so a dual-tone
+ * (DTMF) check can reuse the spectrum.
  * Returns 0.0 if there is no signal worth measuring; *ampl_out gets
  * the tone amplitude in duty counts (half peak-to-peak).
  */
