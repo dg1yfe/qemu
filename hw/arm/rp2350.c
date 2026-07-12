@@ -1682,6 +1682,24 @@ void hmp_world(Monitor *mon, const QDict *qdict)
                        w->ring_count, pl_hz, pl_ampl, sel_hz, sel_ampl);
         return;
     }
+    if (g_str_equal(cmd, "dtmf")) {
+        /* the two strongest spectral peaks on the SEL output, low
+         * frequency first (a DTMF digit is two sin_tab sines summed
+         * at half scale each) */
+        double f[2], a[2];
+        unsigned nt = mcpico_estimate_tones(w->sel_ring, w->ring_count,
+                                            w->ring_widx,
+                                            ARRAY_SIZE(w->sel_ring),
+                                            50000.0, 2, f, a);
+
+        monitor_printf(mon, "dtmf: tones=%u", nt);
+        for (unsigned t = 0; t < nt; t++) {
+            monitor_printf(mon, " f%u=%.2f Hz (ampl %.0f)",
+                           t + 1, f[t], a[t]);
+        }
+        monitor_printf(mon, "\n");
+        return;
+    }
     if (g_str_equal(cmd, "wd")) {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
@@ -1709,6 +1727,6 @@ void hmp_world(Monitor *mon, const QDict *qdict)
     monitor_printf(mon, "world: unknown subcommand '%s'\n"
                    "  available: show | display | head log [clear] | "
                    "key <k...> | keyq | pll | sr | tone <hz> <ampl> | txtone | "
-                   "wd | flash show | ptt on|off | sql on|off | "
+                   "dtmf | wd | flash show | ptt on|off | sql on|off | "
                    "csq on|off | swb on|off | lock on|off\n", cmd);
 }

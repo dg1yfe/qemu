@@ -153,7 +153,14 @@ typedef struct McpicoWorldState {
     int64_t wd_max_gap_ns;
 } McpicoWorldState;
 
-/* mcpico_world.c: tone estimation over a duty-capture ring */
+/* mcpico_world.c: tone estimation over a duty-capture ring (FFT).
+ * mcpico_estimate_tones extracts up to max_tones spectral peaks,
+ * returned sorted by frequency ascending (dual-tone / DTMF capable);
+ * mcpico_estimate_tone_hz is the single-dominant-tone shorthand. */
+unsigned mcpico_estimate_tones(const uint16_t *ring, unsigned count,
+                               unsigned widx, unsigned ring_size,
+                               double sample_hz, unsigned max_tones,
+                               double *freqs, double *ampls);
 double mcpico_estimate_tone_hz(const uint16_t *ring, unsigned count,
                                unsigned widx, unsigned ring_size,
                                double sample_hz, double *ampl_out);
